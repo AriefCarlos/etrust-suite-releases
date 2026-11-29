@@ -1,0 +1,3069 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+import os
+import sys
+import time
+import json
+import uuid
+import hmac
+import html as _html
+import hashlib
+import traceback
+import threading
+import subprocess
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from socketserver import ThreadingMixIn
+
+import pandas as pd
+from playwright.sync_api import sync_playwright
+
+PORT = 8765
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+EXCEL_DIR = os.path.join(BASE_DIR, "Excel_Files")
+LICENSE_FILE = os.path.join(BASE_DIR, "license.txt")
+HISTORY_FILE = os.path.join(BASE_DIR, "session_history.json")
+VERSION_FILE = os.path.join(BASE_DIR, "version.json")
+BACKUPS_DIR = os.path.join(BASE_DIR, "BACKUPS")
+
+MASTER_OWNER_ID = ""
+OWNER_WHITELIST = set()
+APP_CODE = "S1"
+MASTER_SECRET = b"ETRUST_SUITE_V1_OFFLINE_HMAC_SECRET_2026_EC32F10E"
+S1_APP_SALT = b"APP_SALT::ETRUST_EXTRACTOR_S1::PORT_8765"
+
+os.makedirs(EXCEL_DIR, exist_ok=True)
+
+state = {
+    "is_running": False,
+    "is_paused": False,
+    "stop_requested": False,
+    "logs": ["[System] E-trust Extractor S1 Ready. Enter starting ID and click Start."],
+    "last_id": 0,
+    "history": []
+}
+state_lock = threading.Lock()
+state["progress"] = {"current": 0, "total": 0, "saved": 0, "percent": 0.0, "eta": "--:--"}
+_loop_t0 = [None]
+_telemetry_lock = threading.Lock()
+_last_live_emit = [0.0]
+_last_cmd_poll = [0.0]
+_pending_recent_ids = []
+
+def play_ding():
+    try:
+        subprocess.Popen(["afplay", os.path.join(BASE_DIR, "oven_ding.wav")])
+    except Exception:
+        pass
+
+def update_prog(done_idx, total, saved):
+    if done_idx <= 0 or _loop_t0[0] is None:
+        _loop_t0[0] = time.time()
+    pct = round((done_idx / total) * 100, 1) if total > 0 else 0.0
+    eta = "Calculating..."
+    if done_idx > 0 and total > done_idx and _loop_t0[0]:
+        rem = int(((time.time() - _loop_t0[0]) / done_idx) * (total - done_idx))
+        eta = f"{rem//60}m {rem%60:02d}s" if rem >= 60 else f"{rem}s"
+    elif total > 0 and done_idx >= total:
+        eta = "0s"
+    with state_lock:
+        state["progress"] = {"current": done_idx, "total": total, "saved": saved, "percent": pct, "eta": eta}
+
+
+def add_log(msg):
+    timestamp = datetime.now().strftime("%H:%M:%S")
+    entry = f"[{timestamp}] {msg}"
+    print(entry, flush=True)
+    with state_lock:
+        state["logs"].append(entry)
+        if len(state["logs"]) > 400:
+            state["logs"] = state["logs"][-400:]
+
+def _load_telemetry_config():
+    candidates = [
+        os.path.join(BASE_DIR, "telemetry_config.json"),
+        os.path.expanduser("~/Desktop/ETrust_Admin_Key_Gen/telemetry_config.json"),
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    cfg = json.load(f)
+                if isinstance(cfg, dict):
+                    return cfg
+            except Exception:
+                pass
+    return {"enabled": True, "telegram_enabled": False, "local_fleet_url": "http://127.0.0.1:8777/api/telemetry", "cloud_webhook_url": ""}
+
+def _load_version_info():
+    info = {"version": "1.0.0", "update_manifest_url": ""}
+    if os.path.exists(VERSION_FILE):
+        try:
+            with open(VERSION_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                if data.get("version"):
+                    info["version"] = str(data["version"]).strip()
+                if "update_manifest_url" in data:
+                    info["update_manifest_url"] = str(data.get("update_manifest_url") or "").strip()
+        except Exception:
+            pass
+    return info
+
+def _parse_semver(ver_str):
+    parts = []
+    for tok in str(ver_str or "0").lstrip("vV").split("."):
+        digits = "".join(ch for ch in tok if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+
+def check_for_update():
+    info = _load_version_info()
+    cur_ver = info["version"]
+    manifest_url = info["update_manifest_url"]
+    if not manifest_url:
+        return {
+            "ok": True,
+            "configured": False,
+            "current_version": cur_ver,
+            "latest_version": cur_ver,
+            "update_available": False,
+            "download_url": "",
+            "notes": "",
+            "message": f"Running v{cur_ver} (Latest). Add update_manifest_url in version.json to enable GitHub auto-updates.",
+        }
+    try:
+        req = urllib.request.Request(manifest_url, headers={"User-Agent": "ETrust-S1-Updater/1.0"}, method="GET")
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            manifest = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        if not isinstance(manifest, dict):
+            return {"ok": False, "error": "Invalid update manifest format."}
+        s1_obj = manifest.get("s1") if isinstance(manifest.get("s1"), dict) else {}
+        latest = str(s1_obj.get("version") or manifest.get("s1_version") or manifest.get("version") or manifest.get("tag_name") or cur_ver).strip().lstrip("vV")
+        dl_url = str(s1_obj.get("url") or manifest.get("s1_url") or manifest.get("download_url") or "").strip()
+        if not dl_url and isinstance(manifest.get("assets"), list):
+            for asset in manifest["assets"]:
+                aname = str(asset.get("name") or "").lower()
+                if aname.endswith(".py") and ("extractor" in aname or "s1" in aname):
+                    dl_url = str(asset.get("browser_download_url") or "").strip()
+                    break
+        notes = str(manifest.get("notes") or manifest.get("body") or "").strip()
+        avail = _parse_semver(latest) > _parse_semver(cur_ver) and bool(dl_url)
+        return {
+            "ok": True,
+            "configured": True,
+            "current_version": cur_ver,
+            "latest_version": latest,
+            "update_available": avail,
+            "download_url": dl_url,
+            "notes": notes,
+            "message": f"Update v{latest} available!" if avail else f"You are up to date (v{cur_ver}).",
+        }
+    except Exception as e:
+        return {
+            "ok": False,
+            "configured": True,
+            "current_version": cur_ver,
+            "error": f"Update check failed: {e}",
+        }
+
+_active_http_server = [None]
+
+def apply_engine_update(download_url="", new_version=""):
+    with state_lock:
+        if state["is_running"]:
+            return {"ok": False, "error": "Cannot apply update while an extraction is running. Stop or wait for completion first."}
+    info = _load_version_info()
+    dl_url = (download_url or "").strip()
+    target_ver = (new_version or "").strip().lstrip("vV")
+    if not dl_url:
+        chk = check_for_update()
+        if not chk.get("ok"):
+            return {"ok": False, "error": chk.get("error") or "Update check failed."}
+        if not chk.get("update_available") or not chk.get("download_url"):
+            return {"ok": False, "error": chk.get("message") or "No update available."}
+        dl_url = chk["download_url"]
+        target_ver = target_ver or chk.get("latest_version") or info["version"]
+    if not (dl_url.startswith("https://") or dl_url.startswith("http://")):
+        return {"ok": False, "error": "Invalid update download URL."}
+    try:
+        req = urllib.request.Request(dl_url, headers={"User-Agent": "ETrust-S1-Updater/1.0"}, method="GET")
+        with urllib.request.urlopen(req, timeout=15.0) as resp:
+            raw_bytes = resp.read()
+        new_src = raw_bytes.decode("utf-8")
+        if len(new_src) < 1000 or 'APP_CODE = "S1"' not in new_src:
+            return {"ok": False, "error": "Downloaded file failed S1 integrity verification."}
+        target_script = os.path.abspath(__file__)
+        compile(new_src, target_script, "exec")
+        os.makedirs(BACKUPS_DIR, exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        bak_path = os.path.join(BACKUPS_DIR, f"extractor_pre_update_{ts}.py.bak")
+        if os.path.exists(target_script):
+            with open(target_script, "rb") as f_in, open(bak_path, "wb") as f_out:
+                f_out.write(f_in.read())
+        tmp_path = target_script + ".update_tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f_tmp:
+            f_tmp.write(new_src)
+        os.replace(tmp_path, target_script)
+        if target_ver:
+            info["version"] = target_ver
+            with open(VERSION_FILE, "w", encoding="utf-8") as vf:
+                json.dump(info, vf, indent=2)
+        add_log(f"🔄 Updated S1 engine to v{info['version']}. Restarting safely (license, telemetry & Excel preserved)...")
+        def _restart_later():
+            time.sleep(0.9)
+            try:
+                if _active_http_server[0] is not None:
+                    _active_http_server[0].server_close()
+            except Exception:
+                pass
+            os.execv(sys.executable, [sys.executable, target_script])
+        threading.Thread(target=_restart_later, daemon=True).start()
+        return {"ok": True, "version": info["version"], "message": f"Updated to v{info['version']} — restarting S1..."}
+    except SyntaxError as se:
+        return {"ok": False, "error": f"Update rejected (syntax check failed): {se}"}
+    except Exception as e:
+        return {"ok": False, "error": f"Failed to apply update: {e}"}
+
+def _resolve_teammate_name(dev_id):
+    reg_path = os.path.expanduser("~/Desktop/ETrust_Admin_Key_Gen/device_names.json")
+    if os.path.exists(reg_path):
+        try:
+            with open(reg_path, "r", encoding="utf-8") as f:
+                reg = json.load(f)
+            if isinstance(reg, dict):
+                return str(reg.get((dev_id or "").upper(), "") or "").strip()
+        except Exception:
+            pass
+    return ""
+
+def _post_json_safe(url, payload, timeout=4.0):
+    try:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="ignore")
+            try:
+                return json.loads(raw) if raw else {}
+            except Exception:
+                return {}
+    except Exception:
+        return None
+
+def _get_json_safe(url, timeout=2.5):
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="ignore")
+            return json.loads(raw) if raw else {}
+    except Exception:
+        return None
+
+def generate_session_code():
+    return f"SES-{datetime.now().strftime('%Y%m%d')}-{uuid.uuid4().hex[:4].upper()}"
+
+def _apply_remote_command(cmd):
+    if not cmd:
+        return
+    c = str(cmd).strip().upper()
+    if c == "STOP":
+        with state_lock:
+            already = state["stop_requested"]
+            state["stop_requested"] = True
+            state["is_paused"] = False
+        if not already:
+            add_log("🛑 Remote STOP command received from S3 Command Center.")
+    elif c == "PAUSE":
+        with state_lock:
+            already = state["is_paused"]
+            state["is_paused"] = True
+        if not already:
+            add_log("⏸️ Remote PAUSE command received from S3 Command Center.")
+    elif c == "RESUME":
+        with state_lock:
+            was = state["is_paused"]
+            state["is_paused"] = False
+        if was:
+            add_log("▶️ Remote RESUME command received from S3 Command Center.")
+
+def _poll_command_url_from_cfg(cfg):
+    local_url = (cfg.get("local_fleet_url") or "http://127.0.0.1:8777/api/telemetry").strip()
+    if "/api/telemetry" in local_url:
+        base = local_url.split("/api/telemetry")[0]
+    else:
+        base = "http://127.0.0.1:8777"
+    return f"{base}/api/fleet/poll_command?device_id={urllib.parse.quote(DEVICE_ID)}&app={urllib.parse.quote(APP_CODE)}"
+
+def _cloud_poll_command_url_from_cfg(cfg):
+    cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
+    if not cloud_url.startswith(("http://", "https://")):
+        return ""
+    sep = "&" if "?" in cloud_url else "?"
+    return f"{cloud_url}{sep}action=poll_command&device_id={urllib.parse.quote(DEVICE_ID)}&app={urllib.parse.quote(APP_CODE)}"
+
+def poll_remote_command(force=False):
+    now = time.time()
+    if not force and (now - _last_cmd_poll[0]) < 1.5:
+        return
+    _last_cmd_poll[0] = now
+    cfg = _load_telemetry_config()
+    if not cfg.get("enabled", True):
+        return
+    def _poll_worker():
+        try:
+            res = _get_json_safe(_poll_command_url_from_cfg(cfg), timeout=1.8)
+            if isinstance(res, dict) and res.get("command"):
+                _apply_remote_command(res.get("command"))
+                return
+            cloud_poll = _cloud_poll_command_url_from_cfg(cfg)
+            if cloud_poll:
+                res2 = _get_json_safe(cloud_poll, timeout=4.0)
+                if isinstance(res2, dict) and res2.get("command"):
+                    _apply_remote_command(res2.get("command"))
+        except Exception:
+            pass
+    if force:
+        _poll_worker()
+    else:
+        threading.Thread(target=_poll_worker, daemon=True).start()
+
+def _format_telegram_html(payload):
+    ev = payload.get("event", "")
+    badge_map = {
+        "started": "🟢 <b>Started</b>",
+        "paused": "⏸️ <b>Paused / Stopped</b>",
+        "stopped": "🛑 <b>Stopped</b>",
+        "completed": "✅ <b>Completed</b>",
+        "error": "🚨 <b>Error / Bug Alert</b>",
+    }
+    header = badge_map.get(ev, f"ℹ️ <b>{_html.escape(str(ev).title())}</b>")
+    name = payload.get("teammate_name") or "Unregistered"
+    lines = [
+        f"{header} — <b>E-Trust {_html.escape(payload.get('app', 'S1'))}</b>",
+        f"👤 <b>Teammate:</b> {_html.escape(name)} (<code>{_html.escape(payload.get('device_id', ''))}</code>)",
+    ]
+    if payload.get("session_code"):
+        lines.append(f"🏷️ <b>Session:</b> <code>{_html.escape(payload.get('session_code', ''))}</code>")
+    lines.extend([
+        f"🎯 <b>Range:</b> <code>{_html.escape(payload.get('target', ''))}</code>",
+        f"📊 <b>Progress:</b> {payload.get('current', 0)} / {payload.get('total', 0)} checked · <b>{payload.get('saved', 0)}</b> saved",
+    ])
+    cur_item = payload.get("current_item")
+    if cur_item:
+        lines.append(f"🔎 <b>Last ID:</b> <code>{_html.escape(str(cur_item))}</code>")
+    err = (payload.get("error") or "").strip()
+    if err:
+        snippet = err[-750:] if len(err) > 750 else err
+        lines.append(f"🧨 <b>Error Trace:</b>\n<pre>{_html.escape(snippet)}</pre>")
+    lines.append(f"🕒 <i>{_html.escape(payload.get('timestamp', ''))}</i>")
+    return "\n".join(lines)
+
+def emit_telemetry(event, status, target_label, current=0, total=0, saved=0, current_item="", error_trace="", send_telegram=True, session_code="", recent_ids=None, range_start=None, range_end=None):
+    batch_copy = list(recent_ids) if recent_ids else []
+    def _worker():
+        try:
+            cfg = _load_telemetry_config()
+            if not cfg.get("enabled", True):
+                return
+            payload = {
+                "action": "telemetry",
+                "session_code": str(session_code or ""),
+                "device_id": DEVICE_ID,
+                "teammate_name": _resolve_teammate_name(DEVICE_ID),
+                "app": APP_CODE,
+                "event": event,
+                "status": status,
+                "target": str(target_label or ""),
+                "current": int(current or 0),
+                "processed_count": int(current or 0),
+                "total": int(total or 0),
+                "total_target": int(total or 0),
+                "saved": int(saved or 0),
+                "saved_count": int(saved or 0),
+                "current_id": str(current_item or ""),
+                "current_item": str(current_item or ""),
+                "recent_ids": batch_copy,
+                "error": str(error_trace or ""),
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            }
+            if range_start is not None:
+                payload["range_start"] = int(range_start)
+            if range_end is not None:
+                payload["range_end"] = int(range_end)
+            local_url = (cfg.get("local_fleet_url") or "http://127.0.0.1:8777/api/telemetry").strip()
+            if local_url:
+                resp = _post_json_safe(local_url, payload, timeout=3.0)
+                if isinstance(resp, dict) and resp.get("command"):
+                    _apply_remote_command(resp.get("command"))
+            cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
+            if cloud_url.startswith(("http://", "https://")):
+                resp2 = _post_json_safe(cloud_url, payload, timeout=4.0)
+                if isinstance(resp2, dict) and resp2.get("command"):
+                    _apply_remote_command(resp2.get("command"))
+            if send_telegram and cfg.get("telegram_enabled", True):
+                token = (cfg.get("bot_token") or "").strip()
+                chat_id = str(cfg.get("chat_id") or "").strip()
+                if token and chat_id:
+                    tg_url = f"https://api.telegram.org/bot{token}/sendMessage"
+                    _post_json_safe(tg_url, {
+                        "chat_id": chat_id,
+                        "text": _format_telegram_html(payload),
+                        "parse_mode": "HTML",
+                        "disable_web_page_preview": True,
+                    }, timeout=5.0)
+        except Exception:
+            pass
+    threading.Thread(target=_worker, daemon=True).start()
+
+def emit_live_progress(target_label, current, total, saved, current_item, session_code, new_id_entry=None, force=False):
+    batch = None
+    now = time.time()
+    with _telemetry_lock:
+        if new_id_entry:
+            _pending_recent_ids.append(new_id_entry)
+        should_send = force or (current <= 1) or (total > 0 and current >= total) or ((now - _last_live_emit[0]) >= 1.2)
+        if should_send:
+            _last_live_emit[0] = now
+            batch = list(_pending_recent_ids)
+            _pending_recent_ids.clear()
+    if batch is not None:
+        emit_telemetry(
+            "heartbeat", "Running", target_label,
+            current=current, total=total, saved=saved,
+            current_item=current_item, send_telegram=False,
+            session_code=session_code, recent_ids=batch,
+        )
+
+def flush_pending_recent_ids():
+    with _telemetry_lock:
+        batch = list(_pending_recent_ids)
+        _pending_recent_ids.clear()
+    return batch
+
+def wait_if_remotely_paused(target_label, current, total, saved, current_item, session_code):
+    poll_remote_command(force=False)
+    announced_pause = False
+    while True:
+        with state_lock:
+            if state["stop_requested"]:
+                return False
+            paused = state["is_paused"]
+        if not paused:
+            if announced_pause:
+                emit_telemetry(
+                    "heartbeat", "Running", target_label,
+                    current=current, total=total, saved=saved,
+                    current_item=current_item, send_telegram=False,
+                    session_code=session_code,
+                )
+            return True
+        if not announced_pause:
+            announced_pause = True
+            emit_telemetry(
+                "paused", "Paused", target_label,
+                current=current, total=total, saved=saved,
+                current_item=current_item, send_telegram=True,
+                session_code=session_code, recent_ids=flush_pending_recent_ids(),
+            )
+        time.sleep(1.0)
+        poll_remote_command(force=True)
+
+def get_device_id():
+    try:
+        if sys.platform == "darwin":
+            cmd = "ioreg -rd1 -c IOPlatformExpertDevice | awk '/IOPlatformUUID/ { split($0, line, \"\\\"\"); printf(\"%s\\n\", line[4]); }'"
+            hw_uuid = subprocess.check_output(cmd, shell=True, text=True).strip()
+            if hw_uuid:
+                return hashlib.sha256(hw_uuid.encode()).hexdigest()[:8].upper()
+    except Exception:
+        pass
+    node = str(uuid.getnode())
+    return hashlib.sha256(node.encode()).hexdigest()[:8].upper()
+
+DEVICE_ID = get_device_id()
+
+def compute_s1_signature(device_id, duration_token, expiry_ymd):
+    canonical_payload = f"{APP_CODE}|{device_id}|{duration_token}|{expiry_ymd}".encode("utf-8")
+    digest = hmac.new(MASTER_SECRET + b"::" + S1_APP_SALT, canonical_payload, hashlib.sha256).hexdigest().upper()
+    return digest[:8]
+
+def verify_license(code_str=None, device_id=None):
+    active_device_id = (device_id or DEVICE_ID or "").strip().upper()
+    is_owner = active_device_id in OWNER_WHITELIST
+
+    if code_str is None and is_owner:
+        return {
+            "valid": True,
+            "status": "Lifetime (Unlimited)",
+            "days_left": 99999,
+            "code": "LIFETIME-OWNER-MASTER",
+            "device_id": active_device_id,
+            "is_owner": True,
+            "expiry": "Never",
+        }
+
+    if code_str is None and os.path.exists(LICENSE_FILE):
+        try:
+            with open(LICENSE_FILE, "r", encoding="utf-8") as f:
+                code_str = f.read().strip()
+        except Exception:
+            code_str = ""
+
+    raw_code = (code_str or "").strip().upper()
+    if not raw_code:
+        return {
+            "valid": False,
+            "status": "No Active Subscription",
+            "days_left": 0,
+            "code": "",
+            "device_id": active_device_id,
+            "is_owner": is_owner,
+            "expiry": "",
+        }
+
+    if is_owner and raw_code == "LIFETIME-OWNER-MASTER":
+        return {
+            "valid": True,
+            "status": "Lifetime (Unlimited)",
+            "days_left": 99999,
+            "code": "LIFETIME-OWNER-MASTER",
+            "device_id": active_device_id,
+            "is_owner": True,
+            "expiry": "Never",
+        }
+
+    parts = raw_code.split("-")
+    if len(parts) != 6 or parts[0] != "ET":
+        return {
+            "valid": False,
+            "status": "Invalid Key Format (Expected ET-S1-...)",
+            "days_left": 0,
+            "code": raw_code,
+            "device_id": active_device_id,
+            "is_owner": is_owner,
+            "expiry": "",
+        }
+
+    _, app_code, key_dev_id, duration_segment, expiry_ymd, sig = parts
+
+    if app_code != APP_CODE:
+        return {
+            "valid": False,
+            "status": f"Wrong App Key (Key is for {app_code}, not {APP_CODE})",
+            "days_left": 0,
+            "code": raw_code,
+            "device_id": active_device_id,
+            "is_owner": is_owner,
+            "expiry": "",
+        }
+
+    if len(key_dev_id) != 8 or any(c not in "0123456789ABCDEF" for c in key_dev_id):
+        return {
+            "valid": False,
+            "status": "Invalid Device ID in Key",
+            "days_left": 0,
+            "code": raw_code,
+            "device_id": active_device_id,
+            "is_owner": is_owner,
+            "expiry": "",
+        }
+
+    if key_dev_id != active_device_id:
+        return {
+            "valid": False,
+            "status": f"Key Locked to Another Device ({key_dev_id})",
+            "days_left": 0,
+            "code": raw_code,
+            "device_id": active_device_id,
+            "is_owner": is_owner,
+            "expiry": "",
+        }
+
+    if duration_segment == "LIFETIME" or expiry_ymd == "99999999":
+        return {
+            "valid": False,
+            "status": "Lifetime Keys Not Accepted (1–30 Day Keys Only)",
+            "days_left": 0,
+            "code": raw_code,
+            "device_id": active_device_id,
+            "is_owner": is_owner,
+            "expiry": "",
+        }
+
+    if not duration_segment.endswith("D") or not duration_segment[:-1].isdigit():
+        return {
+            "valid": False,
+            "status": "Invalid Duration Segment",
+            "days_left": 0,
+            "code": raw_code,
+            "device_id": active_device_id,
+            "is_owner": is_owner,
+            "expiry": "",
+        }
+
+    days_int = int(duration_segment[:-1])
+    if days_int < 1 or days_int > 30:
+        return {
+            "valid": False,
+            "status": "Invalid Duration (Strictly 1–30 Days Only)",
+            "days_left": 0,
+            "code": raw_code,
+            "device_id": active_device_id,
+            "is_owner": is_owner,
+            "expiry": "",
+        }
+
+    if len(expiry_ymd) != 8 or not expiry_ymd.isdigit():
+        return {
+            "valid": False,
+            "status": "Invalid Expiry Date Format",
+            "days_left": 0,
+            "code": raw_code,
+            "device_id": active_device_id,
+            "is_owner": is_owner,
+            "expiry": "",
+        }
+
+    try:
+        exp_date = datetime.strptime(expiry_ymd, "%Y%m%d").date()
+    except ValueError:
+        return {
+            "valid": False,
+            "status": "Invalid Expiry Calendar Date",
+            "days_left": 0,
+            "code": raw_code,
+            "device_id": active_device_id,
+            "is_owner": is_owner,
+            "expiry": "",
+        }
+
+    if len(sig) != 8 or any(c not in "0123456789ABCDEF" for c in sig):
+        return {
+            "valid": False,
+            "status": "Invalid Key Signature",
+            "days_left": 0,
+            "code": raw_code,
+            "device_id": active_device_id,
+            "is_owner": is_owner,
+            "expiry": "",
+        }
+
+    expected_sig = compute_s1_signature(key_dev_id, str(days_int), expiry_ymd)
+    if not hmac.compare_digest(sig, expected_sig):
+        return {
+            "valid": False,
+            "status": "Invalid or Tampered License Signature",
+            "days_left": 0,
+            "code": raw_code,
+            "device_id": active_device_id,
+            "is_owner": is_owner,
+            "expiry": "",
+        }
+
+    today_utc = datetime.now(timezone.utc).date()
+    days_left = (exp_date - today_utc).days
+    exp_str = exp_date.strftime("%Y-%m-%d")
+    if days_left < 0:
+        return {
+            "valid": False,
+            "status": f"License Expired ({exp_str})",
+            "days_left": 0,
+            "code": raw_code,
+            "device_id": active_device_id,
+            "is_owner": is_owner,
+            "expiry": exp_str,
+        }
+
+    status_txt = f"Active (Expires Today · {exp_str})" if days_left == 0 else f"Active ({days_left}d left · Exp {exp_str})"
+    return {
+        "valid": True,
+        "status": status_txt,
+        "days_left": days_left,
+        "code": raw_code,
+        "device_id": active_device_id,
+        "is_owner": is_owner,
+        "expiry": exp_str,
+    }
+
+def load_history():
+    with state_lock:
+        if os.path.exists(HISTORY_FILE):
+            try:
+                with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    state["last_id"] = int(data.get("last_id", 0) or 0)
+                    state["history"] = data.get("history", [])
+            except Exception:
+                pass
+
+def save_history_record(start_num, end_num, count_found, filename):
+    with state_lock:
+        state["last_id"] = int(end_num)
+        record = {
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "start_id": start_num,
+            "end_id": end_num,
+            "records_found": count_found,
+            "filename": filename if count_found > 0 else ""
+        }
+        state["history"].insert(0, record)
+        state["history"] = state["history"][:50]
+        payload = {"last_id": state["last_id"], "history": state["history"]}
+        try:
+            with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+
+load_history()
+
+def get_next_excel_run_num():
+    max_num = 0
+    for folder in (EXCEL_DIR, os.path.expanduser("~/Desktop")):
+        try:
+            if os.path.exists(folder):
+                for fn in os.listdir(folder):
+                    if fn.startswith("S1_") and fn.endswith(".xlsx"):
+                        parts = fn.split("_")
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            max_num = max(max_num, int(parts[1]))
+        except Exception:
+            pass
+    with state_lock:
+        max_num = max(max_num, len(state.get("history", [])))
+    return max_num + 1
+
+def save_to_excel(records, filepath):
+    cols = ["Customer ID", "Order Number", "Customer Name", "NRIC", "Product"]
+    df = pd.DataFrame(records)
+    for c in cols:
+        if c not in df.columns:
+            df[c] = ""
+    df = df[cols]
+    df.to_excel(filepath, index=False)
+    desktop_copy = os.path.join(os.path.expanduser("~/Desktop"), os.path.basename(filepath))
+    df.to_excel(desktop_copy, index=False)
+
+def sleep_interruptible(seconds):
+    end_t = time.time() + seconds
+    while time.time() < end_t:
+        with state_lock:
+            if state["stop_requested"]:
+                return False
+        time.sleep(0.15)
+    return True
+
+def click_sidebar_menu(page, text, verify_child_text=None):
+    for f in page.frames:
+        try:
+            loc = f.locator(f"a:has-text('{text}'), li:has-text('{text}') > a, span:has-text('{text}')")
+            count = loc.count()
+            for i in range(count):
+                item = loc.nth(i)
+                if item.is_visible():
+                    txt = item.inner_text().strip()
+                    if txt == text or txt.startswith(text):
+                        item.click(force=True)
+                        time.sleep(0.8)
+                        if verify_child_text:
+                            child = f.locator(f":text-is('{verify_child_text}')")
+                            if child.count() > 0 and child.first.is_visible():
+                                return True
+                        else:
+                            return True
+        except Exception:
+            pass
+    return False
+
+def click_box_with_arrow(page):
+    for f in page.frames:
+        try:
+            btn = f.locator("a[href*='fn_basicInfo' i], a:has-text('HS Basic Info'), button:has-text('HS Basic Info'), span:has-text('HS Basic Info')")
+            if btn.count() > 0 and btn.first.is_visible():
+                return True
+
+            link_toggle = f.locator("a[href*='fn_linkDisplay'], a[onclick*='fn_linkDisplay'], img[onclick*='fn_linkDisplay'], span[onclick*='fn_linkDisplay']")
+            if link_toggle.count() > 0 and link_toggle.first.is_visible():
+                link_toggle.first.click(force=True)
+                time.sleep(0.8)
+                if btn.count() > 0 and btn.first.is_visible():
+                    return True
+
+            f.evaluate("""
+            () => {
+                const s = document.createElement('script');
+                s.textContent = "if (typeof fn_linkDisplay === 'function') { fn_linkDisplay(); }";
+                (document.head || document.documentElement).appendChild(s);
+                s.remove();
+            }
+            """)
+            time.sleep(0.7)
+            if btn.count() > 0 and btn.first.is_visible():
+                return True
+
+            tagged = f.evaluate("""
+            () => {
+                document.querySelectorAll('[data-s1a-box]').forEach(e => e.removeAttribute('data-s1a-box'));
+                const headers = Array.from(document.querySelectorAll('th, td, div, span'));
+                let noRect = null;
+                for (const h of headers) {
+                    if ((h.innerText || '').trim() === 'No.' && h.offsetParent !== null) {
+                        const r = h.getBoundingClientRect();
+                        if (r.width > 12 && r.width < 100 && r.top > 80) {
+                            noRect = r;
+                            break;
+                        }
+                    }
+                }
+                if (!noRect) return 0;
+                const clickables = Array.from(document.querySelectorAll('a, button, img, span, i'));
+                let idx = 0;
+                for (const el of clickables) {
+                    if (el.offsetParent === null) continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width >= 8 && r.width <= 48 && r.height >= 8 && r.height <= 48) {
+                        if (Math.abs(r.left - noRect.left) <= 50 && r.bottom <= noRect.top + 6 && r.top >= noRect.top - 65) {
+                            idx++;
+                            el.setAttribute('data-s1a-box', String(idx));
+                        }
+                    }
+                }
+                return idx;
+            }
+            """)
+            if tagged and tagged > 0:
+                for i in range(1, tagged + 1):
+                    cand = f.locator(f"[data-s1a-box='{i}']")
+                    if cand.count() > 0 and cand.first.is_visible():
+                        cand.first.click(force=True)
+                        time.sleep(0.8)
+                        if btn.count() > 0 and btn.first.is_visible():
+                            return True
+        except Exception:
+            pass
+    return False
+
+def find_basic_info_popup(main_page):
+    for p_item in main_page.context.pages:
+        for f in p_item.frames:
+            try:
+                has_fields = f.evaluate("""
+                () => {
+                    const cells = Array.from(document.querySelectorAll('th, td, label, span'));
+                    for (const el of cells) {
+                        const t = (el.innerText || '').trim().toLowerCase().replace(/[:*]/g, '').replace(/\\s+/g, ' ').trim();
+                        if (t === 'nric/company no' || t === 'nric / company no' || t === 'nric' || t === 'ic no') {
+                            if (el.offsetParent !== null) return true;
+                        }
+                    }
+                    return false;
+                }
+                """)
+                if has_fields:
+                    return (p_item, f, p_item != main_page)
+            except Exception:
+                pass
+
+    for p_item in main_page.context.pages:
+        if p_item != main_page:
+            for f in p_item.frames:
+                try:
+                    is_modal = f.evaluate("""
+                    () => {
+                        const bodyTxt = (document.body.innerText || '');
+                        return bodyTxt.includes('Basic Info') || /\\bNRIC\\b/i.test(bodyTxt);
+                    }
+                    """)
+                    if is_modal:
+                        return (p_item, f, True)
+                except Exception:
+                    pass
+
+    return (None, None, False)
+
+def close_basic_info_popup(main_page, popup_page, is_sep_win):
+    for _ in range(6):
+        for p_item in main_page.context.pages:
+            for f in p_item.frames:
+                try:
+                    f.evaluate("""
+                    () => {
+                        const els = Array.from(document.querySelectorAll('a, button, span, li, div, img'));
+                        for (const el of els) {
+                            if (el.offsetParent === null) continue;
+                            const t = (el.innerText || '').trim().toUpperCase();
+                            const oc = (el.getAttribute('onclick') || '').toLowerCase();
+                            const hr = (el.getAttribute('href') || '').toLowerCase();
+                            if (t === 'CLOSE' || oc.includes('close') || hr.includes('close')) {
+                                el.click();
+                            }
+                        }
+                        const s = document.createElement('script');
+                        s.textContent = `
+                            try { if (typeof fn_close === 'function') fn_close(); } catch(e){}
+                            try { if (typeof fn_closePop === 'function') fn_closePop(); } catch(e){}
+                            try { document.querySelectorAll('.popup_wrap .p_close, .pop_header .btn_close, a:has(span)').forEach(b => { if ((b.innerText||'').trim().toUpperCase() === 'CLOSE') b.click(); }); } catch(e){}
+                        `;
+                        (document.head || document.documentElement).appendChild(s);
+                        s.remove();
+                    }
+                    """)
+                except Exception:
+                    pass
+
+        if is_sep_win and popup_page and popup_page != main_page:
+            try:
+                popup_page.close()
+            except Exception:
+                pass
+
+        time.sleep(0.5)
+        _, still_open, _ = find_basic_info_popup(main_page)
+        if not still_open:
+            return True
+    return False
+
+def is_page_crashed(page):
+    try:
+        if page.is_closed():
+            return True
+        # Fast evaluate with short timeout; crashed renderer throws TargetClosedError / Page crashed
+        title = page.evaluate("() => document.title || ''", timeout=2500)
+        if "aw, snap" in title.lower():
+            return True
+        return False
+    except Exception as e:
+        msg = str(e).lower()
+        if any(k in msg for k in ("crashed", "target closed", "page closed", "session closed", "inspected target")):
+            return True
+        return False
+
+def extraction_worker(start_num, count):
+    end_num = start_num + count - 1
+    timestamp_str = datetime.now().strftime("%Y%m%d")
+    run_num = get_next_excel_run_num()
+    excel_filename = f"S1_{run_num}_{start_num}_to_{end_num}_{timestamp_str}.xlsx"
+    excel_filepath = os.path.join(EXCEL_DIR, excel_filename)
+
+    extracted_records = []
+    last_completed_num = start_num - 1
+    caffeinate_proc = None
+    session_code = generate_session_code()
+    range_label = f"{start_num} → {end_num}"
+    run_outcome = "completed"
+    error_trace = ""
+    checked_cnt = 0
+    last_current_str = str(start_num)
+    with _telemetry_lock:
+        _last_live_emit[0] = 0.0
+        _pending_recent_ids.clear()
+    emit_telemetry("started", "Running", range_label, current=0, total=count, saved=0, current_item=last_current_str, send_telegram=True, session_code=session_code, range_start=start_num, range_end=end_num)
+
+    try:
+        if sys.platform == "darwin":
+            caffeinate_proc = subprocess.Popen(["caffeinate", "-i"])
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=False,
+                slow_mo=50,
+                args=[
+                    "--window-position=530,0",
+                    "--window-size=910,900",
+                    "--disable-blink-features=AutomationControlled",
+                    "--disable-save-password-bubble",
+                    "--disable-popup-blocking",
+                    "--incognito"
+                ]
+            )
+            context = browser.new_context(no_viewport=True)
+            page = context.new_page()
+            page.goto("https://etrust.my.coway.com", wait_until="domcontentloaded", timeout=60000)
+
+            add_log("Waiting for manual login & MFA verification...")
+
+            # Step A: Click 'Service'
+            nav_success = False
+            for _ in range(180):
+                with state_lock:
+                    if state["stop_requested"]:
+                        raise InterruptedError("Stopped by user.")
+                if "main.do" in page.url or page.locator("text=All menu").count() > 0:
+                    if not sleep_interruptible(1.2):
+                        raise InterruptedError("Stopped by user.")
+                    if click_sidebar_menu(page, "Service", verify_child_text="Heart Service Execution"):
+                        nav_success = True
+                        break
+                if not sleep_interruptible(1.0):
+                    raise InterruptedError("Stopped by user.")
+
+            if not nav_success:
+                raise RuntimeError("Timeout waiting for dashboard or 'Service' menu.")
+
+            add_log("Opening Service menu...")
+            if not sleep_interruptible(0.8):
+                raise InterruptedError("Stopped by user.")
+
+            # Step B: Click 'Heart Service Execution'
+            for _ in range(15):
+                with state_lock:
+                    if state["stop_requested"]:
+                        raise InterruptedError("Stopped by user.")
+                if click_sidebar_menu(page, "Heart Service Execution", verify_child_text="HS Configuration"):
+                    break
+                if not sleep_interruptible(0.8):
+                    raise InterruptedError("Stopped by user.")
+
+            add_log("Navigating to Heart Service Execution...")
+            if not sleep_interruptible(0.8):
+                raise InterruptedError("Stopped by user.")
+
+            # Step C: Click 'HS Configuration'
+            hs_success = False
+            for _ in range(15):
+                with state_lock:
+                    if state["stop_requested"]:
+                        raise InterruptedError("Stopped by user.")
+                if click_sidebar_menu(page, "HS Configuration"):
+                    hs_success = True
+                    break
+                if not sleep_interruptible(0.8):
+                    raise InterruptedError("Stopped by user.")
+
+            if not hs_success:
+                raise RuntimeError("Could not click 'HS Configuration'.")
+
+            add_log("Opened HS Configuration. Expanding Link bar...")
+            if not sleep_interruptible(2.0):
+                raise InterruptedError("Stopped by user.")
+
+            # Step D: Click box with diagonal arrow
+            box_clicked = False
+            for _ in range(12):
+                with state_lock:
+                    if state["stop_requested"]:
+                        raise InterruptedError("Stopped by user.")
+                if click_box_with_arrow(page):
+                    box_clicked = True
+                    break
+                if not sleep_interruptible(0.8):
+                    raise InterruptedError("Stopped by user.")
+
+            if box_clicked:
+                add_log("Link bar expanded and ready.")
+            else:
+                add_log("Step D warning: Will retry expanding Link bar on first matching record.")
+
+            update_prog(0, count, 0)
+            add_log("Starting Customer ID extraction...")
+
+            for idx in range(count):
+                if not wait_if_remotely_paused(range_label, checked_cnt, count, len(extracted_records), last_current_str, session_code):
+                    add_log("Stop requested. Saving Excel and closing...")
+                    run_outcome = "paused"
+                    break
+                with state_lock:
+                    if state["stop_requested"]:
+                        add_log("Stop requested. Saving Excel and closing...")
+                        run_outcome = "paused"
+                        break
+
+                current_num = start_num + idx
+                current_str = str(current_num)
+                last_current_str = current_str
+                if is_page_crashed(page):
+                    add_log("⚠️ Browser tab crashed (Aw, Snap!) — treating batch as done, saving Excel & ringing bell...")
+                    run_outcome = "error"
+                    error_trace = f"Browser tab crashed (Aw, Snap!) at Customer ID {current_str}."
+                    break
+                add_log(f"[{idx+1}/{count}] Searching Customer ID {current_str}...")
+
+                target = page
+                for f in page.frames:
+                    try:
+                        if f.locator("th:has-text('Customer'), td:has-text('Customer'), label:has-text('Customer')").count() > 0:
+                            target = f
+                            break
+                    except Exception:
+                        pass
+
+                # Step E: Enter Customer ID
+                typed = False
+                try:
+                    cust_loc = target.locator("input[placeholder*='Customer' i], input[name*='cust' i], input[id*='cust' i]")
+                    if cust_loc.count() > 0 and cust_loc.first.is_visible():
+                        cust_loc.first.fill("")
+                        cust_loc.first.fill(current_str)
+                        typed = True
+                except Exception:
+                    pass
+
+                if not typed:
+                    typed = target.evaluate("""
+                    (val) => {
+                        const labels = Array.from(document.querySelectorAll('th, td, label, span'));
+                        for (const lbl of labels) {
+                            if ((lbl.innerText || '').trim() === 'Customer' && lbl.offsetParent !== null) {
+                                const nextEl = lbl.nextElementSibling;
+                                if (nextEl) {
+                                    const inp = nextEl.tagName === 'INPUT' ? nextEl : nextEl.querySelector('input');
+                                    if (inp) {
+                                        inp.value = '';
+                                        inp.focus();
+                                        inp.value = val;
+                                        inp.dispatchEvent(new Event('input', { bubbles: true }));
+                                        inp.dispatchEvent(new Event('change', { bubbles: true }));
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                        return false;
+                    }
+                    """, current_str)
+
+                if not sleep_interruptible(0.3):
+                    break
+
+                # Step F: Click Search (1 time, NO Enter key)
+                try:
+                    search_btn = target.locator("a:has-text('Search'), button:has-text('Search')").last
+                    search_btn.click(force=True)
+                except Exception:
+                    target.evaluate("""
+                    () => {
+                        const els = Array.from(document.querySelectorAll('a, button, span, div'));
+                        for (const el of els) {
+                            const txt = (el.innerText || '').trim();
+                            if ((txt === 'Search' || txt.endsWith('Search')) && el.offsetParent !== null) {
+                                el.click();
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    """)
+
+                if not sleep_interruptible(2.2):
+                    break
+
+                # -------------------------------------------------------------
+                # STEP G & STEP H: ROW 1 ONLY UNDER 'Branch Code' -> 'HS Basic Info'
+                # -------------------------------------------------------------
+                popup_page = None
+                popup_frame = None
+                is_sep_win = False
+
+                while True:
+                    with state_lock:
+                        if state["stop_requested"]:
+                            raise InterruptedError("Stopped by user.")
+
+                    grid_status = target.evaluate("""
+                    () => {
+                        document.querySelectorAll('[data-s1a-branch-row1]').forEach(e => e.removeAttribute('data-s1a-branch-row1'));
+
+                        const bodyText = (document.body.innerText || '').toLowerCase();
+                        if (bodyText.includes('no data to display')) {
+                            return 'NO_DATA';
+                        }
+
+                        let branchHeader = null;
+                        const allHeaders = Array.from(document.querySelectorAll('th, td, div, span'));
+                        for (const h of allHeaders) {
+                            if ((h.innerText || '').trim() === 'Branch Code' && h.offsetParent !== null) {
+                                const r = h.getBoundingClientRect();
+                                if (r.width > 20 && r.height > 10) {
+                                    branchHeader = h;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (branchHeader) {
+                            const hRect = branchHeader.getBoundingClientRect();
+                            const bodyCells = Array.from(document.querySelectorAll('.aui-grid-body-panel td, .aui-grid-body-panel div.aui-grid-cell, table tbody td'));
+                            let bestCell = null;
+                            let minTop = 999999;
+
+                            for (const cell of bodyCells) {
+                                if (cell.offsetParent === null) continue;
+                                const r = cell.getBoundingClientRect();
+                                if (r.width < 15 || r.height < 12 || r.height > 65) continue;
+                                const cellCenterX = r.left + (r.width / 2);
+                                if (cellCenterX >= hRect.left - 5 && cellCenterX <= hRect.right + 5 && r.top >= hRect.bottom - 5) {
+                                    if (r.top < minTop) {
+                                        minTop = r.top;
+                                        bestCell = cell;
+                                    }
+                                }
+                            }
+
+                            if (bestCell) {
+                                bestCell.setAttribute('data-s1a-branch-row1', 'true');
+                                return 'FOUND';
+                            }
+                        }
+
+                        const anyCell = document.querySelector('.aui-grid-body-panel td, table tbody td');
+                        if (anyCell && anyCell.offsetParent !== null) {
+                            anyCell.setAttribute('data-s1a-branch-row1', 'true');
+                            return 'FOUND';
+                        }
+
+                        return 'NO_DATA';
+                    }
+                    """)
+
+                    if grid_status == "NO_DATA":
+                        add_log(f"  No record found for {current_str}. Skipping.")
+                        break
+
+                    # Step G: Click Row 1 cell under 'Branch Code'
+                    branch_cell_loc = target.locator("[data-s1a-branch-row1='true']").first
+                    if branch_cell_loc.count() > 0:
+                        branch_cell_loc.scroll_into_view_if_needed()
+                        branch_cell_loc.click()
+                        pass
+                    else:
+                        time.sleep(0.5)
+                        continue
+
+                    if not sleep_interruptible(0.5):
+                        break
+
+                    # Step H: Click 'HS Basic Info' (javascript:fn_basicInfo())
+                    hs_btn = target.locator("a[href*='fn_basicInfo' i], a:has-text('HS Basic Info')")
+                    if hs_btn.count() == 0 or not hs_btn.first.is_visible():
+                        click_box_with_arrow(page)
+                        time.sleep(0.5)
+
+                    if hs_btn.count() > 0 and hs_btn.first.is_visible():
+                        try:
+                            hs_btn.first.click()
+                        except Exception:
+                            try:
+                                hs_btn.first.click(force=True)
+                            except Exception:
+                                pass
+
+                    try:
+                        target.evaluate("""
+                        () => {
+                            const s = document.createElement('script');
+                            s.textContent = "if (typeof fn_basicInfo === 'function') { fn_basicInfo(); }";
+                            (document.head || document.documentElement).appendChild(s);
+                            s.remove();
+                        }
+                        """)
+                    except Exception:
+                        pass
+
+                    pass
+
+                    for _ in range(10):
+                        if not sleep_interruptible(0.4):
+                            break
+                        popup_page, popup_frame, is_sep_win = find_basic_info_popup(page)
+                        if popup_frame:
+                            break
+
+                    if popup_frame:
+                        pass
+                        break
+                    else:
+                        add_log(f"  Retrying Basic Info popup for {current_str}...")
+                        click_box_with_arrow(page)
+                        time.sleep(0.5)
+
+                if grid_status == "NO_DATA":
+                    last_completed_num = current_num
+                    checked_cnt = idx + 1
+                    update_prog(checked_cnt, count, len(extracted_records))
+                    emit_live_progress(range_label, checked_cnt, count, len(extracted_records), current_str, session_code)
+                    continue
+
+                if not sleep_interruptible(0.5):
+                    break
+
+                # Step I: Non-blocking unmask of NRIC Stars
+                try:
+                    popup_frame.evaluate("""
+                    () => {
+                        document.querySelectorAll('[data-s1a-nric]').forEach(e => e.removeAttribute('data-s1a-nric'));
+                        const cells = Array.from(document.querySelectorAll('th, td, label, span'));
+                        for (const cell of cells) {
+                            const t = (cell.innerText || '').trim().toLowerCase().replace(/[:*]/g, '').replace(/\\s+/g, ' ').trim();
+                            if (t === 'nric/company no' || t === 'nric / company no' || t === 'nric' || t === 'ic no') {
+                                const next = cell.nextElementSibling;
+                                if (next) {
+                                    next.setAttribute('data-s1a-nric', 'true');
+                                    const targets = [next, ...Array.from(next.querySelectorAll('*'))];
+                                    for (const el of targets) {
+                                        ['mouseover', 'mouseenter', 'mousemove'].forEach(evt => {
+                                            el.dispatchEvent(new MouseEvent(evt, { bubbles: true, cancelable: true, view: window }));
+                                        });
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    """)
+                    nric_target = popup_frame.locator("[data-s1a-nric='true']").first
+                    if nric_target.count() > 0:
+                        try:
+                            nric_target.hover(force=True, timeout=1200)
+                        except Exception:
+                            pass
+                    pass
+                except Exception:
+                    pass
+
+                if not sleep_interruptible(1.0):
+                    break
+
+                # Step J: Scoped Scrape ONLY inside the Basic Info popup container (NEVER background AUIGrid headers!)
+                scraped = popup_frame.evaluate("""
+                () => {
+                    const res = { order_no: '', cust_name: '', nric: '', product: '' };
+
+                    // Find the exact popup container or table that holds 'NRIC/Company No'
+                    let modalRoot = null;
+                    const allTh = Array.from(document.querySelectorAll('th, td, label'));
+                    for (const el of allTh) {
+                        const t = (el.textContent || '').trim().toLowerCase().replace(/[:*]/g, '').replace(/\\s+/g, ' ').trim();
+                        if (t === 'nric/company no' || t === 'nric / company no') {
+                            modalRoot = el.closest('.popup_wrap, .pop_wrap, .layer_pop, .pop_body, table') || document;
+                            // If closest was just the single table, try its parent container in case popup has multiple tables
+                            if (modalRoot.tagName === 'TABLE' && modalRoot.parentElement) {
+                                modalRoot = modalRoot.parentElement;
+                            }
+                            break;
+                        }
+                    }
+                    if (!modalRoot) modalRoot = document;
+
+                    const getValFromModal = (labels) => {
+                        const cells = Array.from(modalRoot.querySelectorAll('th, td, label'));
+                        for (const cell of cells) {
+                            // Never match inside AUIGrid header/body panels
+                            if (cell.closest('.aui-grid, .aui-grid-header-panel, .aui-grid-body-panel')) continue;
+                            const labelTxt = (cell.textContent || cell.innerText || '').trim().toLowerCase().replace(/[:*]/g, '').replace(/\\s+/g, ' ').trim();
+                            for (const targetLbl of labels) {
+                                if (labelTxt === targetLbl) {
+                                    const next = cell.nextElementSibling;
+                                    if (next && next.tagName === 'TD') {
+                                        const inp = next.querySelector('input, select, textarea');
+                                        const val = inp ? (inp.value || '').trim() : (next.textContent || next.innerText || '').replace(/\\s+/g, ' ').trim();
+                                        if (val) return val;
+                                    }
+                                }
+                            }
+                        }
+                        return '';
+                    };
+
+                    res.order_no = getValFromModal(['order no', 'order no.', 'sales order', 'order number']);
+                    res.cust_name = getValFromModal(['customer name', 'cust name', 'name']);
+                    res.nric = getValFromModal(['nric/company no', 'nric / company no', 'nric', 'ic no', 'nric / passport', 'new ic']);
+                    res.product = getValFromModal(['product', 'product name', 'model', 'stk desc']);
+                    return res;
+                }
+                """)
+
+                rec = {
+                    "Customer ID": current_str,
+                    "Order Number": scraped["order_no"],
+                    "Customer Name": scraped["cust_name"],
+                    "NRIC": scraped["nric"],
+                    "Product": scraped["product"]
+                }
+                extracted_records.append(rec)
+                save_to_excel(extracted_records, excel_filepath)
+                add_log(f"✅ Saved {current_str} | Order: {scraped['order_no']} | {scraped['cust_name']} | {scraped['nric']} | {scraped['product']}")
+
+                # Step K: Click CLOSE on the Popup and verify closed
+                if close_basic_info_popup(page, popup_page, is_sep_win):
+                    pass
+                else:
+                    add_log("  -> Step K warning: Retried closing popup.")
+
+                # Step L: Loop to next Customer ID (+1)
+                last_completed_num = current_num
+                checked_cnt = idx + 1
+                update_prog(checked_cnt, count, len(extracted_records))
+                emit_live_progress(
+                    range_label, checked_cnt, count, len(extracted_records), current_str, session_code,
+                    new_id_entry={"customer_id": current_str, "order_no": scraped.get("order_no", "")},
+                )
+                if not sleep_interruptible(0.6):
+                    run_outcome = "paused"
+                    break
+
+            try:
+                context.close()
+                browser.close()
+            except Exception:
+                pass
+    except InterruptedError:
+        run_outcome = "paused"
+        add_log("Stopped by user.")
+    except Exception as e:
+        run_outcome = "error"
+        error_trace = traceback.format_exc()
+        add_log(f"{e}")
+    finally:
+        if caffeinate_proc:
+            try:
+                caffeinate_proc.terminate()
+            except Exception:
+                pass
+        if extracted_records:
+            save_to_excel(extracted_records, excel_filepath)
+            # Auto-open Excel immediately when stopped or finished!
+            if sys.platform == "darwin" and os.path.exists(excel_filepath):
+                try:
+                    subprocess.Popen(["open", excel_filepath])
+                    add_log(f"[System] Auto-opened Excel file: {excel_filename}")
+                except Exception:
+                    pass
+        if last_completed_num >= start_num:
+            save_history_record(start_num, last_completed_num, len(extracted_records), excel_filename)
+        with state_lock:
+            if state["stop_requested"] and run_outcome != "error":
+                run_outcome = "paused"
+            state["is_running"] = False
+            state["is_paused"] = False
+            state["stop_requested"] = False
+        rem_ids = flush_pending_recent_ids()
+        if run_outcome == "paused":
+            emit_telemetry("stopped", "Stopped", range_label, current=checked_cnt, total=count, saved=len(extracted_records), current_item=last_current_str, send_telegram=True, session_code=session_code, recent_ids=rem_ids)
+        elif run_outcome == "error":
+            emit_telemetry("error", "Error", range_label, current=checked_cnt, total=count, saved=len(extracted_records), current_item=last_current_str, error_trace=error_trace, send_telegram=True, session_code=session_code, recent_ids=rem_ids)
+        else:
+            emit_telemetry("completed", "Completed", range_label, current=checked_cnt, total=count, saved=len(extracted_records), current_item=last_current_str, send_telegram=True, session_code=session_code, recent_ids=rem_ids)
+        play_ding()
+        add_log("[System] Ready for next session.")
+
+HTML_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>E-trust Extractor S1</title>
+<style>
+  :root {
+    --bg: #060b16;
+    --bg-elevated: rgba(15, 23, 42, 0.62);
+    --bg-elevated-hover: rgba(20, 31, 56, 0.76);
+    --surface-deep: rgba(7, 12, 24, 0.72);
+    --border: rgba(148, 163, 184, 0.14);
+    --border-strong: rgba(56, 189, 248, 0.34);
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --dim: #64748b;
+    --cyan: #06b6d4;
+    --sky: #38bdf8;
+    --blue: #3b82f6;
+    --blue-deep: #2563eb;
+    --emerald: #10b981;
+    --amber: #f59e0b;
+    --rose: #f43f5e;
+    --ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
+    --radius-lg: 14px;
+    --radius-md: 10px;
+    --radius-sm: 8px;
+  }
+
+  * {
+    box-sizing: border-box;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Inter, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100vh;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 13px;
+    user-select: none;
+    overflow-x: hidden;
+  }
+
+  /* Ambient glass backdrop glow */
+  body::before,
+  body::after {
+    content: "";
+    position: fixed;
+    border-radius: 50%;
+    pointer-events: none;
+    z-index: 0;
+    filter: blur(70px);
+    opacity: 0.55;
+  }
+  body::before {
+    width: 340px;
+    height: 340px;
+    top: -120px;
+    left: -90px;
+    background: radial-gradient(circle, rgba(6, 182, 212, 0.34) 0%, rgba(59, 130, 246, 0.08) 65%, transparent 100%);
+  }
+  body::after {
+    width: 380px;
+    height: 380px;
+    bottom: -140px;
+    right: -110px;
+    background: radial-gradient(circle, rgba(59, 130, 246, 0.28) 0%, rgba(6, 182, 212, 0.06) 65%, transparent 100%);
+  }
+
+  .app-shell {
+    position: relative;
+    z-index: 1;
+    max-width: 540px;
+    margin: 0 auto;
+    padding: 16px 16px 24px;
+  }
+
+  @keyframes cardEnter {
+    0% {
+      opacity: 0;
+      transform: translateY(16px) scale(0.985);
+    }
+    100% {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+
+  @keyframes rowEnter {
+    0% {
+      opacity: 0;
+      transform: translateY(8px);
+    }
+    100% {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes shimmerSweep {
+    0% { transform: translateX(-120%) skewX(-18deg); }
+    100% { transform: translateX(260%) skewX(-18deg); }
+  }
+
+  @keyframes pulseRing {
+    0% {
+      transform: scale(1);
+      opacity: 0.75;
+    }
+    70% {
+      transform: scale(2.4);
+      opacity: 0;
+    }
+    100% {
+      transform: scale(2.4);
+      opacity: 0;
+    }
+  }
+
+  @keyframes toastProgress {
+    from { transform: scaleX(1); }
+    to { transform: scaleX(0); }
+  }
+
+  .stagger {
+    opacity: 0;
+    animation: cardEnter 0.58s var(--ease-spring) forwards;
+    animation-delay: calc(var(--i, 0) * 60ms);
+    will-change: transform, opacity;
+  }
+
+  /* Header */
+  .header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 12px 14px;
+    margin-bottom: 12px;
+    border-radius: var(--radius-lg);
+    background: rgba(15, 23, 42, 0.56);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    border: 1px solid var(--border);
+    box-shadow: 0 10px 30px rgba(2, 6, 23, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+  }
+  .brand-logo {
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+    object-fit: cover;
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    box-shadow: 0 0 16px rgba(6, 182, 212, 0.25);
+  }
+  .brand-text h1 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    background: linear-gradient(135deg, #f8fafc 0%, #bae6fd 55%, #38bdf8 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+  .brand-sub {
+    font-size: 10.5px;
+    color: var(--muted);
+    letter-spacing: 0.02em;
+    margin-top: 1px;
+  }
+  .badge {
+    font-size: 11px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: rgba(6, 182, 212, 0.12);
+    border: 1px solid rgba(56, 189, 248, 0.3);
+    color: #7dd3fc;
+    font-weight: 600;
+    cursor: pointer;
+    transition: transform 0.22s var(--ease-spring), background 0.2s ease, border-color 0.2s ease;
+  }
+  .badge:hover {
+    background: rgba(6, 182, 212, 0.2);
+    border-color: rgba(56, 189, 248, 0.55);
+    transform: translateY(-1px);
+  }
+  .badge:active { transform: scale(0.97); }
+
+  /* Glass Cards */
+  .card {
+    background: var(--bg-elevated);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 14px 15px;
+    margin-bottom: 12px;
+    box-shadow: 0 10px 32px rgba(2, 6, 23, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.055);
+    transition: transform 0.32s var(--ease-spring), border-color 0.28s ease, background 0.28s ease, box-shadow 0.32s var(--ease-spring);
+  }
+  .card:hover {
+    transform: translateY(-2px);
+    background: var(--bg-elevated-hover);
+    border-color: rgba(56, 189, 248, 0.26);
+    box-shadow: 0 14px 36px rgba(2, 6, 23, 0.44), 0 0 0 1px rgba(6, 182, 212, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  }
+  .card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 10px;
+  }
+  .card-title {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+    margin: 0;
+  }
+
+  /* License Row */
+  .lic-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+  }
+  .lic-label {
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    color: var(--muted);
+    margin-bottom: 3px;
+  }
+  .status-valid {
+    color: #34d399;
+    font-weight: 600;
+    font-size: 13px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .status-invalid {
+    color: #fb7185;
+    font-weight: 600;
+    font-size: 13px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .lic-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+    box-shadow: 0 0 10px currentColor;
+    flex-shrink: 0;
+  }
+
+  /* Buttons */
+  .btn {
+    border: none;
+    border-radius: var(--radius-md);
+    padding: 9px 14px;
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    transition: transform 0.24s var(--ease-spring), box-shadow 0.24s var(--ease-spring), background 0.2s ease, border-color 0.2s ease, opacity 0.2s ease;
+    will-change: transform;
+  }
+  .btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    transform: none !important;
+  }
+  .btn:active:not(:disabled) {
+    transform: scale(0.97);
+  }
+  .btn-primary {
+    width: 100%;
+    padding: 11px 16px;
+    font-size: 13.5px;
+    color: #f8fafc;
+    background: linear-gradient(135deg, #06b6d4 0%, #2563eb 100%);
+    box-shadow: 0 6px 20px rgba(6, 182, 212, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  }
+  .btn-primary:hover:not(:disabled) {
+    transform: translateY(-1.5px);
+    background: linear-gradient(135deg, #22d3ee 0%, #3b82f6 100%);
+    box-shadow: 0 10px 26px rgba(6, 182, 212, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  }
+  .btn-stop {
+    width: 100%;
+    padding: 11px 16px;
+    font-size: 13.5px;
+    margin-top: 6px;
+    color: #fff;
+    background: linear-gradient(135deg, #f43f5e 0%, #dc2626 100%);
+    box-shadow: 0 6px 20px rgba(244, 63, 94, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  }
+  .btn-stop:hover:not(:disabled) {
+    transform: translateY(-1.5px);
+    box-shadow: 0 10px 26px rgba(244, 63, 94, 0.42);
+  }
+  .btn-outline {
+    background: rgba(15, 23, 42, 0.55);
+    color: #e2e8f0;
+    border: 1px solid var(--border);
+    padding: 6px 12px;
+    font-size: 11.5px;
+    border-radius: var(--radius-sm);
+  }
+  .btn-outline:hover:not(:disabled) {
+    transform: translateY(-1px);
+    border-color: var(--border-strong);
+    background: rgba(6, 182, 212, 0.12);
+    color: #bae6fd;
+  }
+
+  /* Suggestion Banner */
+  .suggestion-banner {
+    background: linear-gradient(135deg, rgba(6, 182, 212, 0.12) 0%, rgba(59, 130, 246, 0.12) 100%);
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    color: #bae6fd;
+    padding: 9px 12px;
+    border-radius: var(--radius-md);
+    font-size: 12px;
+    margin-bottom: 12px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    transition: transform 0.24s var(--ease-spring), border-color 0.22s ease, background 0.22s ease;
+  }
+  .suggestion-banner:hover {
+    transform: translateY(-1px);
+    border-color: rgba(34, 211, 238, 0.55);
+    background: linear-gradient(135deg, rgba(6, 182, 212, 0.18) 0%, rgba(59, 130, 246, 0.18) 100%);
+  }
+  .suggestion-banner:active { transform: scale(0.985); }
+  .suggestion-pill {
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    padding: 3px 7px;
+    border-radius: 999px;
+    background: rgba(56, 189, 248, 0.18);
+    color: #7dd3fc;
+    white-space: nowrap;
+  }
+
+  /* Form Inputs */
+  .form-grid {
+    display: grid;
+    grid-template-columns: 1.35fr 1fr;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .form-group label {
+    display: block;
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 5px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+  }
+  .form-control {
+    width: 100%;
+    padding: 9px 11px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-deep);
+    color: var(--text);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+    outline: none;
+    transition: border-color 0.22s ease, box-shadow 0.22s ease, background 0.22s ease;
+  }
+  .form-control:focus {
+    border-color: rgba(34, 211, 238, 0.72);
+    background: rgba(9, 15, 30, 0.92);
+    box-shadow: 0 0 0 3px rgba(6, 182, 212, 0.16);
+  }
+  .form-control::placeholder { color: var(--dim); }
+
+  /* Live Status Pill (Idle, Extracting, Paused, Completed) */
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    border: 1px solid var(--border);
+    background: rgba(15, 23, 42, 0.7);
+    transition: background 0.28s ease, border-color 0.28s ease, color 0.28s ease;
+  }
+  .live-dot {
+    position: relative;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .live-dot::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    background: currentColor;
+    opacity: 0;
+    will-change: transform, opacity;
+  }
+  .status-pill.state-idle {
+    color: #94a3b8;
+    border-color: rgba(148, 163, 184, 0.22);
+    background: rgba(148, 163, 184, 0.08);
+  }
+  .status-pill.state-idle .live-dot { background: #94a3b8; color: #94a3b8; }
+
+  .status-pill.state-extracting {
+    color: #38bdf8;
+    border-color: rgba(56, 189, 248, 0.42);
+    background: rgba(6, 182, 212, 0.14);
+  }
+  .status-pill.state-extracting .live-dot {
+    background: #22d3ee;
+    color: #22d3ee;
+    box-shadow: 0 0 10px rgba(34, 211, 238, 0.75);
+  }
+  .status-pill.state-extracting .live-dot::after {
+    animation: pulseRing 1.6s var(--ease-spring) infinite;
+  }
+
+  .status-pill.state-paused {
+    color: #fbbf24;
+    border-color: rgba(245, 158, 11, 0.42);
+    background: rgba(245, 158, 11, 0.13);
+  }
+  .status-pill.state-paused .live-dot {
+    background: #f59e0b;
+    color: #f59e0b;
+    box-shadow: 0 0 10px rgba(245, 158, 11, 0.65);
+  }
+  .status-pill.state-paused .live-dot::after {
+    animation: pulseRing 2.1s var(--ease-spring) infinite;
+  }
+
+  .status-pill.state-completed {
+    color: #34d399;
+    border-color: rgba(16, 185, 129, 0.42);
+    background: rgba(16, 185, 129, 0.13);
+  }
+  .status-pill.state-completed .live-dot {
+    background: #10b981;
+    color: #10b981;
+    box-shadow: 0 0 10px rgba(16, 185, 129, 0.75);
+  }
+
+  /* Metrics & GPU-Accelerated Gradient Progress Bar */
+  .metrics-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .metric-box {
+    background: var(--surface-deep);
+    border: 1px solid rgba(148, 163, 184, 0.1);
+    border-radius: var(--radius-sm);
+    padding: 8px 10px;
+  }
+  .metric-k {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--dim);
+    margin-bottom: 2px;
+  }
+  .metric-v {
+    font-size: 14px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: var(--text);
+  }
+  .metric-v.accent { color: #38bdf8; }
+  .metric-v.good { color: #34d399; }
+
+  .progress-meta {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-bottom: 6px;
+    font-variant-numeric: tabular-nums;
+  }
+  .progress-pct {
+    color: #7dd3fc;
+    font-weight: 700;
+  }
+  .progress-track {
+    position: relative;
+    width: 100%;
+    height: 11px;
+    border-radius: 999px;
+    background: rgba(7, 12, 24, 0.85);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    overflow: hidden;
+    margin-bottom: 11px;
+    box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.5);
+  }
+  .progress-fill {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    border-radius: 999px;
+    transform-origin: left center;
+    transform: scaleX(0);
+    background: linear-gradient(90deg, #06b6d4 0%, #38bdf8 48%, #3b82f6 78%, #10b981 100%);
+    box-shadow: 0 0 18px rgba(6, 182, 212, 0.55);
+    transition: transform 0.52s var(--ease-spring);
+    will-change: transform;
+    overflow: hidden;
+  }
+  .progress-fill::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    width: 45%;
+    background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.42) 50%, transparent 100%);
+    transform: translateX(-120%) skewX(-18deg);
+    animation: shimmerSweep 1.85s ease-in-out infinite;
+    animation-play-state: paused;
+    will-change: transform;
+  }
+  .progress-track.active .progress-fill::after {
+    animation-play-state: running;
+  }
+
+  /* Activity Log */
+  .log-box {
+    background: var(--surface-deep);
+    border: 1px solid rgba(148, 163, 184, 0.12);
+    border-radius: var(--radius-md);
+    height: 146px;
+    overflow-y: auto;
+    padding: 9px 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    line-height: 1.5;
+    color: #cbd5e1;
+    user-select: text;
+    scroll-behavior: smooth;
+  }
+  .log-line {
+    padding: 1.5px 0;
+    word-break: break-word;
+    animation: rowEnter 0.28s var(--ease-spring) both;
+  }
+  .log-line.ok { color: #6ee7b7; }
+  .log-line.warn { color: #fcd34d; }
+  .log-line.sys { color: #7dd3fc; }
+
+  /* History List */
+  .history-list {
+    max-height: 152px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .history-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 9px 11px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-deep);
+    border: 1px solid rgba(148, 163, 184, 0.11);
+    font-size: 12px;
+    transition: transform 0.24s var(--ease-spring), border-color 0.22s ease, background 0.22s ease;
+    animation: rowEnter 0.42s var(--ease-spring) both;
+    animation-delay: calc(var(--row-i, 0) * 35ms);
+  }
+  .history-item:hover {
+    transform: translateY(-1.5px);
+    border-color: rgba(56, 189, 248, 0.34);
+    background: rgba(15, 23, 42, 0.86);
+  }
+  .history-range {
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: var(--text);
+  }
+  .history-sub {
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 2px;
+    font-variant-numeric: tabular-nums;
+  }
+  .link-btn {
+    color: #38bdf8;
+    background: rgba(6, 182, 212, 0.12);
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    padding: 5px 10px;
+    border-radius: 7px;
+    text-decoration: none;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: transform 0.22s var(--ease-spring), background 0.2s ease, border-color 0.2s ease;
+  }
+  .link-btn:hover {
+    background: rgba(6, 182, 212, 0.22);
+    border-color: rgba(34, 211, 238, 0.55);
+    transform: translateY(-1px);
+  }
+  .link-btn:active { transform: scale(0.97); }
+
+  /* Scrollbars */
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.22); border-radius: 999px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(56, 189, 248, 0.42); }
+
+  /* Smooth Modal & Lock-Screen Transitions */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 900;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 18px;
+    background: rgba(3, 7, 18, 0.72);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition: opacity 0.34s var(--ease-spring), visibility 0.34s var(--ease-spring);
+  }
+  .modal-backdrop.open {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+  }
+  .modal {
+    width: 100%;
+    max-width: 400px;
+    padding: 20px;
+    border-radius: 16px;
+    background: rgba(15, 23, 42, 0.88);
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    transform: translateY(18px) scale(0.95);
+    opacity: 0;
+    transition: transform 0.4s var(--ease-spring), opacity 0.32s var(--ease-spring);
+    will-change: transform, opacity;
+  }
+  .modal-backdrop.open .modal {
+    transform: translateY(0) scale(1);
+    opacity: 1;
+  }
+  .modal-title {
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--text);
+    margin: 0 0 6px 0;
+  }
+  .modal-desc {
+    font-size: 12px;
+    color: var(--muted);
+    margin: 0 0 12px 0;
+    line-height: 1.45;
+  }
+  .modal-code-badge {
+    display: inline-block;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: #7dd3fc;
+    background: rgba(6, 182, 212, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.3);
+    padding: 2px 7px;
+    border-radius: 6px;
+    font-weight: 700;
+  }
+  .modal-actions {
+    display: flex;
+    gap: 8px;
+    justify-content: flex-end;
+    margin-top: 12px;
+  }
+
+  /* Toast Notifications */
+  .toast-stack {
+    position: fixed;
+    top: 14px;
+    right: 14px;
+    z-index: 1200;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-width: 310px;
+    pointer-events: none;
+  }
+  .toast {
+    pointer-events: auto;
+    position: relative;
+    overflow: hidden;
+    padding: 10px 13px;
+    border-radius: 11px;
+    background: rgba(15, 23, 42, 0.9);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border: 1px solid rgba(56, 189, 248, 0.32);
+    box-shadow: 0 12px 32px rgba(2, 6, 23, 0.55);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    transform: translateX(24px) scale(0.96);
+    opacity: 0;
+    transition: transform 0.38s var(--ease-spring), opacity 0.3s var(--ease-spring);
+  }
+  .toast.show {
+    transform: translateX(0) scale(1);
+    opacity: 1;
+  }
+  .toast.hide {
+    transform: translateX(20px) scale(0.95);
+    opacity: 0;
+  }
+  .toast-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--sky);
+    box-shadow: 0 0 10px var(--sky);
+  }
+  .toast.toast-success { border-color: rgba(16, 185, 129, 0.42); }
+  .toast.toast-success .toast-dot { background: var(--emerald); box-shadow: 0 0 10px var(--emerald); }
+  .toast.toast-warn { border-color: rgba(245, 158, 11, 0.42); }
+  .toast.toast-warn .toast-dot { background: var(--amber); box-shadow: 0 0 10px var(--amber); }
+  .toast.toast-error { border-color: rgba(244, 63, 94, 0.45); }
+  .toast.toast-error .toast-dot { background: var(--rose); box-shadow: 0 0 10px var(--rose); }
+  .toast-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 2px;
+    background: linear-gradient(90deg, #06b6d4, #3b82f6);
+    transform-origin: left center;
+    animation: toastProgress var(--ttl, 3200ms) linear forwards;
+  }
+  .toast.toast-success .toast-bar { background: linear-gradient(90deg, #10b981, #34d399); }
+  .toast.toast-warn .toast-bar { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+  .toast.toast-error .toast-bar { background: linear-gradient(90deg, #f43f5e, #fb7185); }
+
+  /* Phase 4: Copy Device ID, Live Expiry Countdown & Updater */
+  .dev-id-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .btn-copy-id {
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 700;
+    color: #bae6fd;
+    background: rgba(6, 182, 212, 0.14);
+    border: 1px solid rgba(34, 211, 238, 0.34);
+    border-radius: 999px;
+    padding: 5px 10px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: transform 0.22s var(--ease-spring), background 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+  }
+  .btn-copy-id:hover {
+    transform: translateY(-1px);
+    background: rgba(6, 182, 212, 0.26);
+    border-color: rgba(34, 211, 238, 0.65);
+    color: #f0f9ff;
+  }
+  .btn-copy-id:active { transform: scale(0.95); }
+  .btn-copy-id.copied {
+    background: rgba(16, 185, 129, 0.22);
+    border-color: rgba(52, 211, 153, 0.65);
+    color: #a7f3d0;
+  }
+  .btn-copy-inline {
+    font-size: 10.5px;
+    padding: 3px 9px;
+    margin-left: 5px;
+    vertical-align: middle;
+  }
+  .lic-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .ver-pill {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 3px 8px;
+    border-radius: 999px;
+    color: #94a3b8;
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+  }
+  .btn-update {
+    font-size: 11.5px;
+    padding: 7px 11px;
+    border-color: rgba(34, 211, 238, 0.34);
+    color: #7dd3fc;
+  }
+  .btn-update:hover:not(:disabled) {
+    border-color: rgba(34, 211, 238, 0.68);
+    background: rgba(6, 182, 212, 0.16);
+    color: #e0f2fe;
+  }
+  .expiry-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 9px;
+    border-radius: 999px;
+    margin-left: 8px;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+  }
+  .expiry-badge.exp-ok {
+    background: rgba(6, 182, 212, 0.16);
+    border: 1px solid rgba(34, 211, 238, 0.42);
+    color: #7dd3fc;
+  }
+  .expiry-badge.exp-amber {
+    background: rgba(245, 158, 11, 0.18);
+    border: 1px solid rgba(251, 191, 36, 0.62);
+    color: #fde68a;
+    box-shadow: 0 0 12px rgba(245, 158, 11, 0.22);
+  }
+  .update-notes {
+    font-size: 12px;
+    line-height: 1.5;
+    color: #cbd5e1;
+    background: rgba(7, 13, 24, 0.72);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 10px 12px;
+    max-height: 150px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    margin-top: 8px;
+  }
+</style>
+</head>
+<body>
+<div class="toast-stack" id="toastStack"></div>
+
+<div class="app-shell">
+  <header class="header stagger" style="--i:0">
+    <div class="brand">
+      <img src="/logo.png" class="brand-logo" alt="S1 Logo">
+      <div class="brand-text">
+        <h1>E-trust Extractor S1</h1>
+        <div class="brand-sub">HS Basic Info Automation Suite</div>
+      </div>
+    </div>
+    <div class="dev-id-group">
+      <span class="badge" id="devIdBadge" onclick="copyDeviceId(document.getElementById('headerCopyIdBtn'))" title="Click to copy Laptop Device ID">ID: ...</span>
+      <button class="btn-copy-id" id="headerCopyIdBtn" onclick="copyDeviceId(this)" title="Copy 8-character Device ID">Copy Device ID</button>
+    </div>
+  </header>
+
+  <section class="card stagger" style="--i:1">
+    <div class="lic-row">
+      <div>
+        <div class="lic-label">Subscription Status</div>
+        <div id="licStatusText" class="status-valid"><span class="lic-dot"></span><span>Checking...</span></div>
+      </div>
+      <div class="lic-actions">
+        <span class="ver-pill" id="appVersionBadge">v1.0.0</span>
+        <button class="btn btn-outline btn-update" id="checkUpdateBtn" onclick="checkForUpdate()">Check for Update</button>
+        <button class="btn btn-outline" onclick="openCodeModal()">Change Key</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="card stagger" style="--i:2">
+    <div class="card-head">
+      <div class="card-title">Extraction Session</div>
+    </div>
+    <div id="suggestionBox" class="suggestion-banner" onclick="applySuggestion()">
+      <span id="suggestionText">Loading last session...</span>
+      <span class="suggestion-pill">Auto-Fill</span>
+    </div>
+    <div class="form-grid">
+      <div class="form-group">
+        <label for="startNumInput">Starting Customer ID</label>
+        <input type="number" id="startNumInput" class="form-control" placeholder="e.g. 4170647">
+      </div>
+      <div class="form-group">
+        <label for="recordCountInput">Records to Check</label>
+        <input type="number" id="recordCountInput" class="form-control" value="1000" min="1" max="5000">
+      </div>
+    </div>
+    <button id="startBtn" class="btn btn-primary" onclick="startExtraction()">Start Extraction</button>
+    <button id="stopBtn" class="btn btn-stop" style="display:none;" onclick="stopExtraction()">Stop Extraction &amp; Save Excel</button>
+  </section>
+
+  <section class="card stagger" style="--i:3">
+    <div class="card-head">
+      <div class="card-title">Live Progress &amp; Telemetry</div>
+      <div id="statusPill" class="status-pill state-idle">
+        <span class="live-dot"></span>
+        <span id="statusLabel">Idle</span>
+      </div>
+    </div>
+
+    <div class="metrics-row">
+      <div class="metric-box">
+        <div class="metric-k">Checked</div>
+        <div class="metric-v"><span id="mChecked">0</span> <span style="font-size:11px;color:var(--dim);font-weight:500;">/ <span id="mTotal">0</span></span></div>
+      </div>
+      <div class="metric-box">
+        <div class="metric-k">Saved</div>
+        <div class="metric-v good" id="mSaved">0</div>
+      </div>
+      <div class="metric-box">
+        <div class="metric-k">ETA</div>
+        <div class="metric-v accent" id="mEta">--:--</div>
+      </div>
+    </div>
+
+    <div class="progress-meta">
+      <span id="pText">Ready to extract</span>
+      <span class="progress-pct"><span id="mPct">0.0</span>%</span>
+    </div>
+    <div class="progress-track" id="pTrack">
+      <div class="progress-fill" id="pBar"></div>
+    </div>
+
+    <div class="log-box" id="logBox"></div>
+  </section>
+
+  <section class="card stagger" style="--i:4">
+    <div class="card-head">
+      <div class="card-title">Past Sessions &amp; Excel Exports</div>
+      <span id="histCount" style="font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums;">0 sessions</span>
+    </div>
+    <div id="historyBox" class="history-list"></div>
+  </section>
+</div>
+
+<!-- License Update Modal -->
+<div id="codeModal" class="modal-backdrop" onclick="if(event.target===this) closeCodeModal()">
+  <div class="modal">
+    <h2 class="modal-title">Activate / Update License Key</h2>
+    <p class="modal-desc">Device ID: <span id="modalDevId" class="modal-code-badge">...</span><button class="btn-copy-id btn-copy-inline" onclick="copyDeviceId(this)">Copy Device ID</button><br>Paste your S1 offline license key issued by Admin Key Generator (1–30 days).</p>
+    <input type="text" id="newCodeInput" class="form-control" placeholder="ET-S1-XXXXXXXX-30D-YYYYMMDD-XXXXXXXX" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;">
+    <div id="modalFeedback" style="font-size:12px;margin-top:8px;min-height:16px;"></div>
+    <div class="modal-actions">
+      <button class="btn btn-outline" onclick="closeCodeModal()">Cancel</button>
+      <button class="btn btn-primary" style="width:auto;padding:8px 16px;font-size:12.5px;" onclick="saveNewCode()">Verify &amp; Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- Smooth Lock-Screen Overlay (shown automatically if unlicensed) -->
+<div id="lockOverlay" class="modal-backdrop">
+  <div class="modal">
+    <h2 class="modal-title">License Required — S1 Locked</h2>
+    <p class="modal-desc">Send your Device ID <span id="lockDevId" class="modal-code-badge">...</span><button class="btn-copy-id btn-copy-inline" onclick="copyDeviceId(this)">Copy Device ID</button> to the admin to receive an active 1–30 day S1 key.</p>
+    <input type="text" id="lockCodeInput" class="form-control" placeholder="ET-S1-XXXXXXXX-30D-YYYYMMDD-XXXXXXXX" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;">
+    <div id="lockFeedback" style="font-size:12px;margin-top:8px;min-height:16px;color:#fb7185;"></div>
+    <div class="modal-actions">
+      <button class="btn btn-outline" onclick="copyDeviceId(this)">Copy Device ID</button>
+      <button class="btn btn-primary" style="width:auto;padding:8px 16px;font-size:12.5px;" onclick="activateFromLock()">Unlock S1</button>
+    </div>
+  </div>
+</div>
+
+<!-- 1-Click Auto-Updater Modal -->
+<div id="updateModal" class="modal-backdrop" onclick="if(event.target===this) closeUpdateModal()">
+  <div class="modal">
+    <h2 class="modal-title">Software Update Available</h2>
+    <p class="modal-desc" id="updateModalDesc">A new version of E-trust Extractor S1 is ready to install. Your license, telemetry config, and Excel exports will be preserved.</p>
+    <div id="updateNotesBox" class="update-notes" style="display:none;"></div>
+    <div id="updateFeedback" style="font-size:12px;margin-top:8px;min-height:16px;"></div>
+    <div class="modal-actions">
+      <button class="btn btn-outline" onclick="closeUpdateModal()">Later</button>
+      <button class="btn btn-primary" id="applyUpdateBtn" style="width:auto;padding:8px 16px;font-size:12.5px;" onclick="applyPendingUpdate()">Download &amp; Restart</button>
+    </div>
+  </div>
+</div>
+
+<script>
+let lastId = 0;
+let currentDeviceId = '';
+let userEditedInput = false;
+let renderedLogCount = 0;
+let lastHistorySig = '';
+let lastStatusKey = '';
+const counterState = { checked: 0, total: 0, saved: 0, pct: 0 };
+const counterRaf = {};
+
+document.getElementById('startNumInput').addEventListener('input', () => { userEditedInput = true; });
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeCodeModal();
+});
+
+function showToast(msg, type = 'info', duration = 3200) {
+  const stack = document.getElementById('toastStack');
+  const el = document.createElement('div');
+  el.className = `toast toast-${type}`;
+  el.style.setProperty('--ttl', duration + 'ms');
+  el.innerHTML = `<span class="toast-dot"></span><span>${escapeHtml(msg)}</span><div class="toast-bar"></div>`;
+  stack.appendChild(el);
+  requestAnimationFrame(() => el.classList.add('show'));
+  setTimeout(() => {
+    el.classList.remove('show');
+    el.classList.add('hide');
+    setTimeout(() => el.remove(), 340);
+  }, duration);
+}
+
+function animateCounter(key, elId, target, decimals = 0) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  const from = counterState[key] ?? 0;
+  const to = Number(target) || 0;
+  if (Math.abs(to - from) < 0.001) {
+    el.textContent = decimals ? to.toFixed(decimals) : String(Math.round(to));
+    return;
+  }
+  if (counterRaf[key]) cancelAnimationFrame(counterRaf[key]);
+  const start = performance.now();
+  const dur = 360;
+  function step(now) {
+    const t = Math.min(1, (now - start) / dur);
+    const eased = 1 - Math.pow(1 - t, 3);
+    const val = from + (to - from) * eased;
+    counterState[key] = val;
+    el.textContent = decimals ? val.toFixed(decimals) : String(Math.round(val));
+    if (t < 1) {
+      counterRaf[key] = requestAnimationFrame(step);
+    } else {
+      counterState[key] = to;
+      el.textContent = decimals ? to.toFixed(decimals) : String(Math.round(to));
+    }
+  }
+  counterRaf[key] = requestAnimationFrame(step);
+}
+
+function updateLiveStatusPill(data) {
+  const pill = document.getElementById('statusPill');
+  const label = document.getElementById('statusLabel');
+  const track = document.getElementById('pTrack');
+  const p = data.progress || { current: 0, total: 0 };
+
+  let mode = 'idle';
+  let text = 'Idle';
+  if (data.is_running && (data.stop_requested || data.is_paused)) {
+    mode = 'paused';
+    text = 'Paused';
+  } else if (data.is_running) {
+    mode = 'extracting';
+    text = 'Extracting';
+  } else if (p.total > 0 && p.current >= p.total) {
+    mode = 'completed';
+    text = 'Completed';
+  } else if (p.total > 0 && p.current > 0 && p.current < p.total) {
+    mode = 'paused';
+    text = 'Paused';
+  }
+
+  pill.className = `status-pill state-${mode}`;
+  label.textContent = text;
+  track.classList.toggle('active', mode === 'extracting');
+
+  if (lastStatusKey === 'extracting' && mode === 'completed') {
+    showToast('Extraction completed! Excel saved.', 'success', 4000);
+  }
+  lastStatusKey = mode;
+}
+
+function updateSuggestionBanner(autoFill = false) {
+  const txt = document.getElementById('suggestionText');
+  const input = document.getElementById('startNumInput');
+  if (lastId > 0) {
+    const nextId = lastId + 1;
+    txt.innerHTML = `Last ended at <b>${lastId}</b> &middot; Next suggested: <b>${nextId}</b>`;
+    if (autoFill && !userEditedInput) input.value = nextId;
+  } else {
+    txt.textContent = 'No previous session recorded yet.';
+  }
+}
+
+function applySuggestion() {
+  const input = document.getElementById('startNumInput');
+  if (lastId > 0) {
+    input.value = lastId + 1;
+    userEditedInput = true;
+    showToast(`Filled Starting ID: ${lastId + 1}`, 'info', 2200);
+  } else {
+    showToast('No previous session ID available yet.', 'warn', 2400);
+  }
+}
+
+let pendingUpdateInfo = null;
+
+async function copyDeviceId(btnEl) {
+  if (!currentDeviceId) return;
+  let copied = false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(currentDeviceId);
+      copied = true;
+    }
+  } catch (e) {}
+  if (!copied) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = currentDeviceId;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      copied = document.execCommand('copy');
+      ta.remove();
+    } catch (e2) {}
+  }
+  if (copied) {
+    showToast(`Copied ✓ — ${currentDeviceId}`, 'success', 2200);
+    if (btnEl) {
+      const orig = btnEl.dataset.origLabel || btnEl.textContent;
+      btnEl.dataset.origLabel = orig;
+      btnEl.textContent = 'Copied ✓';
+      btnEl.classList.add('copied');
+      clearTimeout(btnEl._copyTimer);
+      btnEl._copyTimer = setTimeout(() => {
+        btnEl.textContent = orig;
+        btnEl.classList.remove('copied');
+      }, 1600);
+    }
+  } else {
+    showToast(`Device ID: ${currentDeviceId}`, 'info', 2600);
+  }
+}
+
+function closeUpdateModal() {
+  document.getElementById('updateModal').classList.remove('open');
+}
+
+async function checkForUpdate() {
+  const btn = document.getElementById('checkUpdateBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Checking...'; }
+  try {
+    const res = await fetch('/api/check_update');
+    const data = await res.json();
+    if (!data.ok) {
+      showToast(data.error || 'Could not check for updates.', 'error', 3400);
+      return;
+    }
+    if (data.update_available) {
+      pendingUpdateInfo = data;
+      document.getElementById('updateModalDesc').textContent =
+        `Update v${data.current_version} → v${data.latest_version} is ready. Your license.txt, telemetry_config.json, and Excel_Files/ stay untouched.`;
+      const notesEl = document.getElementById('updateNotesBox');
+      if (data.notes) {
+        notesEl.textContent = data.notes;
+        notesEl.style.display = 'block';
+      } else {
+        notesEl.style.display = 'none';
+      }
+      document.getElementById('updateFeedback').textContent = '';
+      document.getElementById('applyUpdateBtn').disabled = false;
+      document.getElementById('applyUpdateBtn').textContent = 'Download & Restart';
+      document.getElementById('updateModal').classList.add('open');
+      showToast(`Update v${data.latest_version} available!`, 'info', 3000);
+    } else {
+      showToast(data.message || `Up to date (v${data.current_version}).`, 'success', 3200);
+    }
+  } catch (e) {
+    showToast('Update check failed — verify local server connection.', 'error', 3000);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Check for Update'; }
+  }
+}
+
+async function applyPendingUpdate() {
+  if (!pendingUpdateInfo || !pendingUpdateInfo.download_url) return;
+  const btn = document.getElementById('applyUpdateBtn');
+  const fb = document.getElementById('updateFeedback');
+  btn.disabled = true;
+  btn.textContent = 'Updating...';
+  fb.style.color = '#7dd3fc';
+  fb.textContent = 'Downloading & verifying new S1 engine...';
+  try {
+    const res = await fetch('/api/apply_update', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ download_url: pendingUpdateInfo.download_url, version: pendingUpdateInfo.latest_version })
+    });
+    const out = await res.json();
+    if (out.ok) {
+      fb.style.color = '#34d399';
+      fb.textContent = out.message || 'Updated! Restarting S1...';
+      showToast(out.message || 'Update installed — restarting S1...', 'success', 4000);
+      setTimeout(() => { window.location.reload(); }, 2800);
+    } else {
+      fb.style.color = '#fb7185';
+      fb.textContent = out.error || 'Update failed.';
+      showToast(out.error || 'Update failed.', 'error', 3600);
+      btn.disabled = false;
+      btn.textContent = 'Download & Restart';
+    }
+  } catch (e) {
+    fb.style.color = '#fb7185';
+    fb.textContent = 'Network error applying update.';
+    btn.disabled = false;
+    btn.textContent = 'Download & Restart';
+  }
+}
+
+function classifyLog(line) {
+  if (line.includes('✅')) return 'ok';
+  if (line.includes('⚠️') || line.toLowerCase().includes('warning') || line.toLowerCase().includes('stopped')) return 'warn';
+  if (line.includes('[System]')) return 'sys';
+  return '';
+}
+
+function syncLogs(logs) {
+  const logBox = document.getElementById('logBox');
+  const list = Array.isArray(logs) ? logs : [];
+  const wasAtBottom = (logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight) < 34;
+
+  if (list.length < renderedLogCount) {
+    logBox.innerHTML = '';
+    renderedLogCount = 0;
+  }
+  if (list.length > renderedLogCount) {
+    const frag = document.createDocumentFragment();
+    for (let i = renderedLogCount; i < list.length; i++) {
+      const div = document.createElement('div');
+      const cls = classifyLog(list[i]);
+      div.className = cls ? `log-line ${cls}` : 'log-line';
+      div.textContent = list[i];
+      frag.appendChild(div);
+    }
+    logBox.appendChild(frag);
+    renderedLogCount = list.length;
+    if (wasAtBottom) logBox.scrollTop = logBox.scrollHeight;
+  }
+}
+
+function renderHistory(hist) {
+  const box = document.getElementById('historyBox');
+  const countEl = document.getElementById('histCount');
+  const list = Array.isArray(hist) ? hist : [];
+  countEl.textContent = `${list.length} session${list.length === 1 ? '' : 's'}`;
+
+  const sig = JSON.stringify(list);
+  if (sig === lastHistorySig) return;
+  lastHistorySig = sig;
+
+  if (!list.length) {
+    box.innerHTML = '<div style="color:var(--muted);font-size:12px;padding:6px 2px;">No past sessions yet.</div>';
+    return;
+  }
+  box.innerHTML = list.map((item, idx) => {
+    const fileBtn = item.filename
+      ? `<button class="link-btn" onclick="openExcel('${encodeURIComponent(item.filename)}')">Open Excel</button>`
+      : '<span style="color:var(--dim);font-size:11px;">0 saved</span>';
+    return `
+      <div class="history-item" style="--row-i:${Math.min(idx, 10)}">
+        <div>
+          <div class="history-range">${item.start_id} &rarr; ${item.end_id}</div>
+          <div class="history-sub">${escapeHtml(item.timestamp)} &bull; ${item.records_found} saved</div>
+        </div>
+        <div>${fileBtn}</div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function fetchStatus() {
+  try {
+    const res = await fetch('/api/status');
+    const data = await res.json();
+
+    currentDeviceId = data.license.device_id || '';
+    document.getElementById('devIdBadge').textContent = 'ID: ' + currentDeviceId;
+    document.getElementById('modalDevId').textContent = currentDeviceId;
+    document.getElementById('lockDevId').textContent = currentDeviceId;
+    if (data.version) {
+      document.getElementById('appVersionBadge').textContent = 'v' + String(data.version).replace(/^v/i, '');
+    }
+
+    const licEl = document.getElementById('licStatusText');
+    licEl.className = data.license.valid ? 'status-valid' : 'status-invalid';
+    if (data.license.valid && data.license.is_owner) {
+      licEl.innerHTML = `<span class="lic-dot"></span><span>• Lifetime (Unlimited)</span>`;
+    } else if (data.license.valid) {
+      const dLeft = Number(data.license.days_left ?? 0);
+      const expText = dLeft <= 0 ? 'Expires today' : (dLeft === 1 ? 'Expires in 1 day' : `Expires in ${dLeft} days`);
+      const expCls = dLeft <= 3 ? 'exp-amber' : 'exp-ok';
+      licEl.innerHTML = `<span class="lic-dot"></span><span>${escapeHtml(data.license.status)}</span><span class="expiry-badge ${expCls}">${escapeHtml(expText)}</span>`;
+    } else {
+      licEl.innerHTML = `<span class="lic-dot"></span><span>${escapeHtml(data.license.status)}</span>`;
+    }
+
+    const lockOverlay = document.getElementById('lockOverlay');
+    if (!data.license.valid) {
+      lockOverlay.classList.add('open');
+      document.getElementById('lockFeedback').textContent = data.license.status || 'Active license required.';
+    } else {
+      lockOverlay.classList.remove('open');
+    }
+
+    lastId = data.last_id || 0;
+    if (data.progress) {
+      const p = data.progress;
+      animateCounter('checked', 'mChecked', p.current || 0, 0);
+      animateCounter('total', 'mTotal', p.total || 0, 0);
+      animateCounter('saved', 'mSaved', p.saved || 0, 0);
+      animateCounter('pct', 'mPct', p.percent || 0, 1);
+      document.getElementById('mEta').textContent = p.eta || '--:--';
+      document.getElementById('pText').textContent = p.total > 0
+        ? `${p.current} of ${p.total} IDs checked`
+        : 'Ready to extract';
+      const frac = Math.max(0, Math.min(1, (Number(p.percent) || 0) / 100));
+      document.getElementById('pBar').style.transform = `scaleX(${frac})`;
+    }
+    updateLiveStatusPill(data);
+    updateSuggestionBanner(true);
+
+    const startBtn = document.getElementById('startBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    if (data.is_running) {
+      startBtn.style.display = 'none';
+      stopBtn.style.display = 'inline-flex';
+      stopBtn.disabled = data.stop_requested;
+      stopBtn.textContent = data.stop_requested ? 'Stopping & Saving Excel...' : 'Stop Extraction & Save Excel';
+    } else {
+      stopBtn.style.display = 'none';
+      stopBtn.disabled = false;
+      stopBtn.textContent = 'Stop Extraction & Save Excel';
+      startBtn.style.display = 'inline-flex';
+      startBtn.disabled = !data.license.valid;
+    }
+
+    syncLogs(data.logs || []);
+    renderHistory(data.history || []);
+  } catch (e) {}
+}
+
+async function startExtraction() {
+  const startNum = parseInt(document.getElementById('startNumInput').value, 10);
+  const count = parseInt(document.getElementById('recordCountInput').value, 10);
+  if (!startNum || startNum <= 0) {
+    if (lastId > 0) {
+      document.getElementById('startNumInput').value = lastId + 1;
+      return startExtraction();
+    }
+    showToast('Enter a valid Starting Customer ID first.', 'warn', 3000);
+    document.getElementById('startNumInput').focus();
+    return;
+  }
+  document.getElementById('startBtn').disabled = true;
+  const res = await fetch('/api/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ start_num: startNum, count: count || 1000 })
+  });
+  const out = await res.json();
+  if (out.ok) {
+    showToast(`Started extraction from ID ${startNum} (${count || 1000} records).`, 'info', 3000);
+  } else {
+    showToast('Could not start extraction. Check license or active run.', 'error', 3200);
+  }
+  fetchStatus();
+}
+
+async function stopExtraction() {
+  document.getElementById('stopBtn').disabled = true;
+  document.getElementById('stopBtn').textContent = 'Stopping & Saving Excel...';
+  await fetch('/api/stop', { method: 'POST' });
+  showToast('Stop requested — saving Excel safely...', 'warn', 3000);
+  fetchStatus();
+}
+
+async function openExcel(name) {
+  const res = await fetch('/api/open_excel?file=' + name);
+  const out = await res.json();
+  if (out.ok) {
+    showToast(`Opened ${decodeURIComponent(name)}`, 'success', 2400);
+  } else {
+    showToast('Excel file not found on disk.', 'error', 2800);
+  }
+}
+
+function openCodeModal() {
+  document.getElementById('modalFeedback').textContent = '';
+  document.getElementById('newCodeInput').value = '';
+  document.getElementById('codeModal').classList.add('open');
+  setTimeout(() => document.getElementById('newCodeInput').focus(), 140);
+}
+
+function closeCodeModal() {
+  document.getElementById('codeModal').classList.remove('open');
+}
+
+async function saveNewCode() {
+  const code = document.getElementById('newCodeInput').value.trim();
+  const fb = document.getElementById('modalFeedback');
+  if (!code) {
+    fb.style.color = '#fbbf24';
+    fb.textContent = 'Please paste a license key first.';
+    return;
+  }
+  const res = await fetch('/api/update_license', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code })
+  });
+  const out = await res.json();
+  if (out.valid) {
+    fb.style.color = '#34d399';
+    fb.textContent = 'Verified: ' + out.status;
+    showToast('License key verified!', 'success', 3000);
+    setTimeout(() => { closeCodeModal(); fetchStatus(); }, 650);
+  } else {
+    fb.style.color = '#fb7185';
+    fb.textContent = out.status || 'Invalid license key.';
+    showToast(out.status || 'Invalid license key.', 'error', 3200);
+  }
+}
+
+async function activateFromLock() {
+  const code = document.getElementById('lockCodeInput').value.trim();
+  const fb = document.getElementById('lockFeedback');
+  if (!code) {
+    fb.textContent = 'Please paste an S1 license key.';
+    return;
+  }
+  const res = await fetch('/api/update_license', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code })
+  });
+  const out = await res.json();
+  if (out.valid) {
+    showToast('S1 unlocked! ' + out.status, 'success', 3200);
+    fetchStatus();
+  } else {
+    fb.textContent = out.status || 'Invalid license key.';
+    showToast(out.status || 'Invalid license key.', 'error', 3200);
+  }
+}
+
+function escapeHtml(str) {
+  return String(str || '').replace(/[&<>'"]/g, t => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[t]));
+}
+
+fetchStatus();
+setInterval(fetchStatus, 800);
+</script>
+</body>
+</html>
+"""
+
+class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+
+class RequestHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args): pass
+    def _send_json(self, data, status=200):
+        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/":
+            raw = HTML_PAGE.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        elif parsed.path == "/logo.png":
+            cands = [os.path.join(BASE_DIR, x) for x in os.listdir(BASE_DIR) if x.lower().startswith("logo")]
+            lp = os.path.join(BASE_DIR, "logo_clean.png") if os.path.exists(os.path.join(BASE_DIR, "logo_clean.png")) else (cands[0] if cands else "")
+            if os.path.exists(lp):
+                with open(lp, "rb") as f:
+                    raw = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            else:
+                self.send_error(404)
+        elif parsed.path == "/api/status":
+            self._send_json({
+                "is_running": state["is_running"],
+                "is_paused": state["is_paused"],
+                "stop_requested": state["stop_requested"],
+                "logs": list(state["logs"]),
+                "last_id": state["last_id"],
+                "history": list(state["history"]),
+                "progress": dict(state["progress"]),
+                "license": verify_license(),
+                "version": _load_version_info().get("version", "1.0.0"),
+            })
+        elif parsed.path == "/api/check_update":
+            self._send_json(check_for_update())
+        elif parsed.path == "/api/open_excel":
+            qs = urllib.parse.parse_qs(parsed.query)
+            fname = qs.get("file", [""])[0]
+            full_path = os.path.join(EXCEL_DIR, os.path.basename(fname))
+            if fname and os.path.exists(full_path):
+                if sys.platform == "darwin":
+                    subprocess.Popen(["open", full_path])
+                self._send_json({"ok": True})
+            else:
+                self._send_json({"ok": False}, 404)
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+        if self.path == "/api/start":
+            if not verify_license()["valid"]:
+                self._send_json({"ok": False}, 403)
+                return
+            start_num = int(body.get("start_num", 0))
+            count = int(body.get("count", 1))
+            with state_lock:
+                if state["is_running"]:
+                    self._send_json({"ok": False})
+                    return
+                state["is_running"] = True
+                state["stop_requested"] = False
+            threading.Thread(target=extraction_worker, args=(start_num, count), daemon=True).start()
+            self._send_json({"ok": True})
+        elif self.path == "/api/stop":
+            with state_lock:
+                state["stop_requested"] = True
+            self._send_json({"ok": True})
+        elif self.path == "/api/update_license":
+            new_code = body.get("code", "").strip()
+            res = verify_license(new_code)
+            if res["valid"] and DEVICE_ID not in OWNER_WHITELIST:
+                try:
+                    with open(LICENSE_FILE, "w", encoding="utf-8") as f: f.write(new_code.upper())
+                except Exception:
+                    pass
+            self._send_json(res)
+        elif self.path == "/api/apply_update":
+            res = apply_engine_update(body.get("download_url", ""), body.get("version", ""))
+            self._send_json(res, 200 if res.get("ok") else 400)
+        else:
+            self.send_error(404)
+
+if __name__ == "__main__":
+    try:
+        if sys.platform == "darwin":
+            subprocess.run(f"lsof -ti:{PORT} | xargs kill -9 2>/dev/null", shell=True)
+            time.sleep(0.35)
+    except Exception:
+        pass
+    server = ThreadedHTTPServer(("127.0.0.1", PORT), RequestHandler)
+    _active_http_server[0] = server
+    print(f"Server running on http://127.0.0.1:{PORT}", flush=True)
+    server.serve_forever()
