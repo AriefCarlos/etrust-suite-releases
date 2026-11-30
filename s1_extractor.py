@@ -41,6 +41,8 @@ state = {
     "is_running": False,
     "is_paused": False,
     "stop_requested": False,
+    "status_mode": "",
+    "status_alert": "",
     "logs": ["[System] E-trust Extractor S1 Ready. Enter starting ID and click Start."],
     "last_id": 0,
     "history": []
@@ -52,12 +54,53 @@ _telemetry_lock = threading.Lock()
 _last_live_emit = [0.0]
 _last_cmd_poll = [0.0]
 _pending_recent_ids = []
+STALL_WATCHDOG_SEC = 120.0
+
+def open_path_os(path):
+    try:
+        if not path or not os.path.exists(path):
+            return False
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        elif sys.platform.startswith("win"):
+            os.startfile(path)
+        else:
+            subprocess.Popen(["xdg-open", path])
+        return True
+    except Exception:
+        return False
 
 def play_ding():
+    wav_path = os.path.join(BASE_DIR, "oven_ding.wav")
+    if not os.path.exists(wav_path):
+        wav_path = os.path.join(BASE_DIR, "oven_ding.wav")
     try:
-        subprocess.Popen(["afplay", os.path.join(BASE_DIR, "oven_ding.wav")])
+        if sys.platform == "darwin":
+            subprocess.Popen(["afplay", wav_path])
+        elif sys.platform.startswith("win"):
+            import winsound
+            winsound.PlaySound(wav_path, winsound.SND_FILENAME | winsound.SND_ASYNC)
     except Exception:
         pass
+
+def play_alert_bell(sound="Glass"):
+    """Ring a loud macOS system bell (Glass.aiff / Sosumi.aiff) with cross-platform fallback."""
+    try:
+        if sys.platform == "darwin":
+            preferred = f"/System/Library/Sounds/{sound}.aiff"
+            fallback = "/System/Library/Sounds/Sosumi.aiff" if sound == "Glass" else "/System/Library/Sounds/Glass.aiff"
+            sound_file = preferred if os.path.exists(preferred) else (fallback if os.path.exists(fallback) else "")
+            if sound_file:
+                subprocess.Popen(["afplay", sound_file])
+                return
+            play_ding()
+        elif sys.platform.startswith("win"):
+            import winsound
+            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+        else:
+            play_ding()
+    except Exception:
+        play_ding()
 
 def update_prog(done_idx, total, saved):
     if done_idx <= 0 or _loop_t0[0] is None:
@@ -339,6 +382,8 @@ def _format_telegram_html(payload):
         "paused": "⏸️ <b>Paused / Stopped</b>",
         "stopped": "🛑 <b>Stopped</b>",
         "completed": "✅ <b>Completed</b>",
+        "crashed": "💥 <b>Tab Crashed (Aw, Snap!)</b>",
+        "stalled": "⏱️ <b>Stalled (&gt;2 min) — Auto-Stopped</b>",
         "error": "🚨 <b>Error / Bug Alert</b>",
     }
     header = badge_map.get(ev, f"ℹ️ <b>{_html.escape(str(ev).title())}</b>")
@@ -353,17 +398,21 @@ def _format_telegram_html(payload):
         f"🎯 <b>Range:</b> <code>{_html.escape(payload.get('target', ''))}</code>",
         f"📊 <b>Progress:</b> {payload.get('current', 0)} / {payload.get('total', 0)} checked · <b>{payload.get('saved', 0)}</b> saved",
     ])
+    last_saved = payload.get("last_extracted_id")
     cur_item = payload.get("current_item")
-    if cur_item:
+    if last_saved:
+        lines.append(f"💾 <b>Last Extracted ID:</b> <code>{_html.escape(str(last_saved))}</code>")
+    elif cur_item:
         lines.append(f"🔎 <b>Last ID:</b> <code>{_html.escape(str(cur_item))}</code>")
     err = (payload.get("error") or "").strip()
     if err:
         snippet = err[-750:] if len(err) > 750 else err
-        lines.append(f"🧨 <b>Error Trace:</b>\n<pre>{_html.escape(snippet)}</pre>")
+        lbl = "📌 <b>Alert Details:</b>" if ev in ("stalled", "crashed") else "🧨 <b>Error Trace:</b>"
+        lines.append(f"{lbl}\n<pre>{_html.escape(snippet)}</pre>")
     lines.append(f"🕒 <i>{_html.escape(payload.get('timestamp', ''))}</i>")
     return "\n".join(lines)
 
-def emit_telemetry(event, status, target_label, current=0, total=0, saved=0, current_item="", error_trace="", send_telegram=True, session_code="", recent_ids=None, range_start=None, range_end=None):
+def emit_telemetry(event, status, target_label, current=0, total=0, saved=0, current_item="", error_trace="", send_telegram=True, session_code="", recent_ids=None, last_extracted_id=""):
     batch_copy = list(recent_ids) if recent_ids else []
     def _worker():
         try:
@@ -387,15 +436,12 @@ def emit_telemetry(event, status, target_label, current=0, total=0, saved=0, cur
                 "saved_count": int(saved or 0),
                 "current_id": str(current_item or ""),
                 "current_item": str(current_item or ""),
+                "last_extracted_id": str(last_extracted_id or ""),
                 "recent_ids": batch_copy,
                 "error": str(error_trace or ""),
                 "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             }
-            if range_start is not None:
-                payload["range_start"] = int(range_start)
-            if range_end is not None:
-                payload["range_end"] = int(range_end)
             local_url = (cfg.get("local_fleet_url") or "http://127.0.0.1:8777/api/telemetry").strip()
             if local_url:
                 resp = _post_json_safe(local_url, payload, timeout=3.0)
@@ -481,6 +527,12 @@ def get_device_id():
             hw_uuid = subprocess.check_output(cmd, shell=True, text=True).strip()
             if hw_uuid:
                 return hashlib.sha256(hw_uuid.encode()).hexdigest()[:8].upper()
+        elif sys.platform.startswith("win"):
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography") as k:
+                mguid, _ = winreg.QueryValueEx(k, "MachineGuid")
+                if mguid and str(mguid).strip():
+                    return hashlib.sha256(str(mguid).strip().encode()).hexdigest()[:8].upper()
     except Exception:
         pass
     node = str(uuid.getnode())
@@ -748,8 +800,17 @@ def save_to_excel(records, filepath):
             df[c] = ""
     df = df[cols]
     df.to_excel(filepath, index=False)
-    desktop_copy = os.path.join(os.path.expanduser("~/Desktop"), os.path.basename(filepath))
-    df.to_excel(desktop_copy, index=False)
+    try:
+        desk_dir = os.path.expanduser("~/Desktop")
+        if not os.path.isdir(desk_dir):
+            od_desk = os.path.expanduser("~/OneDrive/Desktop")
+            if os.path.isdir(od_desk):
+                desk_dir = od_desk
+        if os.path.isdir(desk_dir):
+            desktop_copy = os.path.join(desk_dir, os.path.basename(filepath))
+            df.to_excel(desktop_copy, index=False)
+    except Exception:
+        pass
 
 def sleep_interruptible(seconds):
     end_t = time.time() + seconds
@@ -930,18 +991,48 @@ def close_basic_info_popup(main_page, popup_page, is_sep_win):
             return True
     return False
 
-def is_page_crashed(page):
+class _TabCrashError(Exception):
+    pass
+
+class _StallTimeoutError(Exception):
+    pass
+
+def _is_crash_exception(exc):
+    cls_name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    if "targetclosed" in cls_name or "target closed" in msg:
+        return True
+    crash_tokens = (
+        "crashed",
+        "target closed",
+        "page closed",
+        "session closed",
+        "inspected target",
+        "browser has been closed",
+        "context or browser has been closed",
+        "execution context was destroyed",
+        "frame was detached",
+        "aw, snap",
+        "renderer",
+    )
+    return any(tok in msg for tok in crash_tokens)
+
+def is_page_crashed(page, crash_event=None):
     try:
-        if page.is_closed():
+        if crash_event is not None and crash_event.is_set():
+            return True
+        if page is None or page.is_closed():
             return True
         # Fast evaluate with short timeout; crashed renderer throws TargetClosedError / Page crashed
-        title = page.evaluate("() => document.title || ''", timeout=2500)
-        if "aw, snap" in title.lower():
+        probe = page.evaluate(
+            "() => ((document.title || '') + ' ' + ((document.body && document.body.innerText) ? document.body.innerText.slice(0, 400) : '')).toLowerCase()",
+            timeout=2500,
+        )
+        if any(k in probe for k in ("aw, snap", "something went wrong while displaying this webpage", "error code: out of memory")):
             return True
         return False
     except Exception as e:
-        msg = str(e).lower()
-        if any(k in msg for k in ("crashed", "target closed", "page closed", "session closed", "inspected target")):
+        if _is_crash_exception(e):
             return True
         return False
 
@@ -954,6 +1045,7 @@ def extraction_worker(start_num, count):
 
     extracted_records = []
     last_completed_num = start_num - 1
+    last_saved_customer_id = ""
     caffeinate_proc = None
     session_code = generate_session_code()
     range_label = f"{start_num} → {end_num}"
@@ -961,10 +1053,21 @@ def extraction_worker(start_num, count):
     error_trace = ""
     checked_cnt = 0
     last_current_str = str(start_num)
+    bell_already_rung = False
+
+    page_crashed_event = threading.Event()
+    stall_triggered_event = threading.Event()
+    watchdog_stop_event = threading.Event()
+    last_extract_ts = [time.time()]
+
+    with state_lock:
+        state["status_mode"] = ""
+        state["status_alert"] = ""
     with _telemetry_lock:
         _last_live_emit[0] = 0.0
         _pending_recent_ids.clear()
-    emit_telemetry("started", "Running", range_label, current=0, total=count, saved=0, current_item=last_current_str, send_telegram=True, session_code=session_code, range_start=start_num, range_end=end_num)
+    # Report session start WITHOUT planned range_start/range_end so S3 only tracks truly saved IDs
+    emit_telemetry("started", "Running", range_label, current=0, total=count, saved=0, current_item=last_current_str, send_telegram=True, session_code=session_code)
 
     try:
         if sys.platform == "darwin":
@@ -985,6 +1088,11 @@ def extraction_worker(start_num, count):
             )
             context = browser.new_context(no_viewport=True)
             page = context.new_page()
+            page.set_default_timeout(15000)
+            try:
+                page.on("crash", lambda *_: page_crashed_event.set())
+            except Exception:
+                pass
             page.goto("https://etrust.my.coway.com", wait_until="domcontentloaded", timeout=60000)
 
             add_log("Waiting for manual login & MFA verification...")
@@ -995,6 +1103,8 @@ def extraction_worker(start_num, count):
                 with state_lock:
                     if state["stop_requested"]:
                         raise InterruptedError("Stopped by user.")
+                if is_page_crashed(page, page_crashed_event):
+                    raise _TabCrashError("Browser tab crashed (Aw, Snap!) during login/navigation.")
                 if "main.do" in page.url or page.locator("text=All menu").count() > 0:
                     if not sleep_interruptible(1.2):
                         raise InterruptedError("Stopped by user.")
@@ -1062,15 +1172,48 @@ def extraction_worker(start_num, count):
                 add_log("Step D warning: Will retry expanding Link bar on first matching record.")
 
             update_prog(0, count, 0)
-            add_log("Starting Customer ID extraction...")
+            add_log("Starting Customer ID extraction (2-min stall watchdog & crash guard active)...")
+
+            # Start 2-minute (120s) stall watchdog once extraction loop begins
+            last_extract_ts[0] = time.time()
+            def _stall_watchdog():
+                while not watchdog_stop_event.wait(2.0):
+                    with state_lock:
+                        if not state["is_running"] or state["stop_requested"]:
+                            return
+                        paused = state["is_paused"]
+                    if paused:
+                        last_extract_ts[0] = time.time()
+                        continue
+                    if (time.time() - last_extract_ts[0]) >= STALL_WATCHDOG_SEC:
+                        stall_triggered_event.set()
+                        with state_lock:
+                            state["stop_requested"] = True
+                        return
+            threading.Thread(target=_stall_watchdog, daemon=True).start()
+
+            def _check_watchdog_and_crash(cid_str):
+                if page_crashed_event.is_set() or is_page_crashed(page, page_crashed_event):
+                    raise _TabCrashError(f"Browser tab crashed (Aw, Snap!) at Customer ID {cid_str}.")
+                if stall_triggered_event.is_set() or (time.time() - last_extract_ts[0]) >= STALL_WATCHDOG_SEC:
+                    stall_triggered_event.set()
+                    raise _StallTimeoutError(
+                        f"S1 stalled for >2 minutes (120s) with zero new rows extracted. "
+                        f"Stopped automatically & saved {len(extracted_records)} rows. "
+                        f"Last extracted Customer ID: {last_saved_customer_id or 'None'}."
+                    )
 
             for idx in range(count):
-                if not wait_if_remotely_paused(range_label, checked_cnt, count, len(extracted_records), last_current_str, session_code):
+                if not wait_if_remotely_paused(range_label, checked_cnt, count, len(extracted_records), last_saved_customer_id or last_current_str, session_code):
+                    if stall_triggered_event.is_set():
+                        _check_watchdog_and_crash(last_current_str)
                     add_log("Stop requested. Saving Excel and closing...")
                     run_outcome = "paused"
                     break
                 with state_lock:
                     if state["stop_requested"]:
+                        if stall_triggered_event.is_set():
+                            _check_watchdog_and_crash(last_current_str)
                         add_log("Stop requested. Saving Excel and closing...")
                         run_outcome = "paused"
                         break
@@ -1078,306 +1221,327 @@ def extraction_worker(start_num, count):
                 current_num = start_num + idx
                 current_str = str(current_num)
                 last_current_str = current_str
-                if is_page_crashed(page):
-                    add_log("⚠️ Browser tab crashed (Aw, Snap!) — treating batch as done, saving Excel & ringing bell...")
-                    run_outcome = "error"
-                    error_trace = f"Browser tab crashed (Aw, Snap!) at Customer ID {current_str}."
-                    break
+                _check_watchdog_and_crash(current_str)
                 add_log(f"[{idx+1}/{count}] Searching Customer ID {current_str}...")
 
-                target = page
-                for f in page.frames:
+                try:
+                    target = page
+                    for f in page.frames:
+                        try:
+                            if f.locator("th:has-text('Customer'), td:has-text('Customer'), label:has-text('Customer')").count() > 0:
+                                target = f
+                                break
+                        except Exception as fe:
+                            if _is_crash_exception(fe):
+                                raise _TabCrashError(f"Browser tab crashed (Aw, Snap!) while scanning frames at Customer ID {current_str}: {fe}")
+
+                    # Step E: Enter Customer ID
+                    typed = False
                     try:
-                        if f.locator("th:has-text('Customer'), td:has-text('Customer'), label:has-text('Customer')").count() > 0:
-                            target = f
-                            break
-                    except Exception:
-                        pass
+                        cust_loc = target.locator("input[placeholder*='Customer' i], input[name*='cust' i], input[id*='cust' i]")
+                        if cust_loc.count() > 0 and cust_loc.first.is_visible():
+                            cust_loc.first.fill("")
+                            cust_loc.first.fill(current_str)
+                            typed = True
+                    except Exception as ee:
+                        if _is_crash_exception(ee):
+                            raise _TabCrashError(f"Browser tab crashed (Aw, Snap!) entering Customer ID {current_str}: {ee}")
 
-                # Step E: Enter Customer ID
-                typed = False
-                try:
-                    cust_loc = target.locator("input[placeholder*='Customer' i], input[name*='cust' i], input[id*='cust' i]")
-                    if cust_loc.count() > 0 and cust_loc.first.is_visible():
-                        cust_loc.first.fill("")
-                        cust_loc.first.fill(current_str)
-                        typed = True
-                except Exception:
-                    pass
-
-                if not typed:
-                    typed = target.evaluate("""
-                    (val) => {
-                        const labels = Array.from(document.querySelectorAll('th, td, label, span'));
-                        for (const lbl of labels) {
-                            if ((lbl.innerText || '').trim() === 'Customer' && lbl.offsetParent !== null) {
-                                const nextEl = lbl.nextElementSibling;
-                                if (nextEl) {
-                                    const inp = nextEl.tagName === 'INPUT' ? nextEl : nextEl.querySelector('input');
-                                    if (inp) {
-                                        inp.value = '';
-                                        inp.focus();
-                                        inp.value = val;
-                                        inp.dispatchEvent(new Event('input', { bubbles: true }));
-                                        inp.dispatchEvent(new Event('change', { bubbles: true }));
-                                        return true;
+                    if not typed:
+                        typed = target.evaluate("""
+                        (val) => {
+                            const labels = Array.from(document.querySelectorAll('th, td, label, span'));
+                            for (const lbl of labels) {
+                                if ((lbl.innerText || '').trim() === 'Customer' && lbl.offsetParent !== null) {
+                                    const nextEl = lbl.nextElementSibling;
+                                    if (nextEl) {
+                                        const inp = nextEl.tagName === 'INPUT' ? nextEl : nextEl.querySelector('input');
+                                        if (inp) {
+                                            inp.value = '';
+                                            inp.focus();
+                                            inp.value = val;
+                                            inp.dispatchEvent(new Event('input', { bubbles: true }));
+                                            inp.dispatchEvent(new Event('change', { bubbles: true }));
+                                            return true;
+                                        }
                                     }
                                 }
                             }
+                            return false;
                         }
-                        return false;
-                    }
-                    """, current_str)
+                        """, current_str)
 
-                if not sleep_interruptible(0.3):
-                    break
-
-                # Step F: Click Search (1 time, NO Enter key)
-                try:
-                    search_btn = target.locator("a:has-text('Search'), button:has-text('Search')").last
-                    search_btn.click(force=True)
-                except Exception:
-                    target.evaluate("""
-                    () => {
-                        const els = Array.from(document.querySelectorAll('a, button, span, div'));
-                        for (const el of els) {
-                            const txt = (el.innerText || '').trim();
-                            if ((txt === 'Search' || txt.endsWith('Search')) && el.offsetParent !== null) {
-                                el.click();
-                                return true;
-                            }
-                        }
-                        return false;
-                    }
-                    """)
-
-                if not sleep_interruptible(2.2):
-                    break
-
-                # -------------------------------------------------------------
-                # STEP G & STEP H: ROW 1 ONLY UNDER 'Branch Code' -> 'HS Basic Info'
-                # -------------------------------------------------------------
-                popup_page = None
-                popup_frame = None
-                is_sep_win = False
-
-                while True:
-                    with state_lock:
-                        if state["stop_requested"]:
-                            raise InterruptedError("Stopped by user.")
-
-                    grid_status = target.evaluate("""
-                    () => {
-                        document.querySelectorAll('[data-s1a-branch-row1]').forEach(e => e.removeAttribute('data-s1a-branch-row1'));
-
-                        const bodyText = (document.body.innerText || '').toLowerCase();
-                        if (bodyText.includes('no data to display')) {
-                            return 'NO_DATA';
-                        }
-
-                        let branchHeader = null;
-                        const allHeaders = Array.from(document.querySelectorAll('th, td, div, span'));
-                        for (const h of allHeaders) {
-                            if ((h.innerText || '').trim() === 'Branch Code' && h.offsetParent !== null) {
-                                const r = h.getBoundingClientRect();
-                                if (r.width > 20 && r.height > 10) {
-                                    branchHeader = h;
-                                    break;
-                                }
-                            }
-                        }
-
-                        if (branchHeader) {
-                            const hRect = branchHeader.getBoundingClientRect();
-                            const bodyCells = Array.from(document.querySelectorAll('.aui-grid-body-panel td, .aui-grid-body-panel div.aui-grid-cell, table tbody td'));
-                            let bestCell = null;
-                            let minTop = 999999;
-
-                            for (const cell of bodyCells) {
-                                if (cell.offsetParent === null) continue;
-                                const r = cell.getBoundingClientRect();
-                                if (r.width < 15 || r.height < 12 || r.height > 65) continue;
-                                const cellCenterX = r.left + (r.width / 2);
-                                if (cellCenterX >= hRect.left - 5 && cellCenterX <= hRect.right + 5 && r.top >= hRect.bottom - 5) {
-                                    if (r.top < minTop) {
-                                        minTop = r.top;
-                                        bestCell = cell;
-                                    }
-                                }
-                            }
-
-                            if (bestCell) {
-                                bestCell.setAttribute('data-s1a-branch-row1', 'true');
-                                return 'FOUND';
-                            }
-                        }
-
-                        const anyCell = document.querySelector('.aui-grid-body-panel td, table tbody td');
-                        if (anyCell && anyCell.offsetParent !== null) {
-                            anyCell.setAttribute('data-s1a-branch-row1', 'true');
-                            return 'FOUND';
-                        }
-
-                        return 'NO_DATA';
-                    }
-                    """)
-
-                    if grid_status == "NO_DATA":
-                        add_log(f"  No record found for {current_str}. Skipping.")
+                    if not sleep_interruptible(0.3):
+                        if stall_triggered_event.is_set():
+                            _check_watchdog_and_crash(current_str)
+                        run_outcome = "paused"
                         break
 
-                    # Step G: Click Row 1 cell under 'Branch Code'
-                    branch_cell_loc = target.locator("[data-s1a-branch-row1='true']").first
-                    if branch_cell_loc.count() > 0:
-                        branch_cell_loc.scroll_into_view_if_needed()
-                        branch_cell_loc.click()
-                        pass
-                    else:
-                        time.sleep(0.5)
+                    # Step F: Click Search (1 time, NO Enter key)
+                    try:
+                        search_btn = target.locator("a:has-text('Search'), button:has-text('Search')").last
+                        search_btn.click(force=True)
+                    except Exception as se:
+                        if _is_crash_exception(se):
+                            raise _TabCrashError(f"Browser tab crashed (Aw, Snap!) clicking Search at Customer ID {current_str}: {se}")
+                        target.evaluate("""
+                        () => {
+                            const els = Array.from(document.querySelectorAll('a, button, span, div'));
+                            for (const el of els) {
+                                const txt = (el.innerText || '').trim();
+                                if ((txt === 'Search' || txt.endsWith('Search')) && el.offsetParent !== null) {
+                                    el.click();
+                                    return true;
+                                }
+                            }
+                            return false;
+                        }
+                        """)
+
+                    if not sleep_interruptible(2.2):
+                        if stall_triggered_event.is_set():
+                            _check_watchdog_and_crash(current_str)
+                        run_outcome = "paused"
+                        break
+
+                    # -------------------------------------------------------------
+                    # STEP G & STEP H: ROW 1 ONLY UNDER 'Branch Code' -> 'HS Basic Info'
+                    # -------------------------------------------------------------
+                    popup_page = None
+                    popup_frame = None
+                    is_sep_win = False
+
+                    while True:
+                        _check_watchdog_and_crash(current_str)
+                        with state_lock:
+                            if state["stop_requested"]:
+                                raise InterruptedError("Stopped by user.")
+
+                        grid_status = target.evaluate("""
+                        () => {
+                            document.querySelectorAll('[data-s1a-branch-row1]').forEach(e => e.removeAttribute('data-s1a-branch-row1'));
+
+                            const bodyText = (document.body.innerText || '').toLowerCase();
+                            if (bodyText.includes('no data to display')) {
+                                return 'NO_DATA';
+                            }
+
+                            let branchHeader = null;
+                            const allHeaders = Array.from(document.querySelectorAll('th, td, div, span'));
+                            for (const h of allHeaders) {
+                                if ((h.innerText || '').trim() === 'Branch Code' && h.offsetParent !== null) {
+                                    const r = h.getBoundingClientRect();
+                                    if (r.width > 20 && r.height > 10) {
+                                        branchHeader = h;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            if (branchHeader) {
+                                const hRect = branchHeader.getBoundingClientRect();
+                                const bodyCells = Array.from(document.querySelectorAll('.aui-grid-body-panel td, .aui-grid-body-panel div.aui-grid-cell, table tbody td'));
+                                let bestCell = null;
+                                let minTop = 999999;
+
+                                for (const cell of bodyCells) {
+                                    if (cell.offsetParent === null) continue;
+                                    const r = cell.getBoundingClientRect();
+                                    if (r.width < 15 || r.height < 12 || r.height > 65) continue;
+                                    const cellCenterX = r.left + (r.width / 2);
+                                    if (cellCenterX >= hRect.left - 5 && cellCenterX <= hRect.right + 5 && r.top >= hRect.bottom - 5) {
+                                        if (r.top < minTop) {
+                                            minTop = r.top;
+                                            bestCell = cell;
+                                        }
+                                    }
+                                }
+
+                                if (bestCell) {
+                                    bestCell.setAttribute('data-s1a-branch-row1', 'true');
+                                    return 'FOUND';
+                                }
+                            }
+
+                            const anyCell = document.querySelector('.aui-grid-body-panel td, table tbody td');
+                            if (anyCell && anyCell.offsetParent !== null) {
+                                anyCell.setAttribute('data-s1a-branch-row1', 'true');
+                                return 'FOUND';
+                            }
+
+                            return 'NO_DATA';
+                        }
+                        """)
+
+                        if grid_status == "NO_DATA":
+                            add_log(f"  No record found for {current_str}. Skipping.")
+                            break
+
+                        # Step G: Click Row 1 cell under 'Branch Code'
+                        branch_cell_loc = target.locator("[data-s1a-branch-row1='true']").first
+                        if branch_cell_loc.count() > 0:
+                            branch_cell_loc.scroll_into_view_if_needed()
+                            branch_cell_loc.click()
+                        else:
+                            time.sleep(0.5)
+                            continue
+
+                        if not sleep_interruptible(0.5):
+                            if stall_triggered_event.is_set():
+                                _check_watchdog_and_crash(current_str)
+                            raise InterruptedError("Stopped by user.")
+
+                        # Step H: Click 'HS Basic Info' (javascript:fn_basicInfo())
+                        hs_btn = target.locator("a[href*='fn_basicInfo' i], a:has-text('HS Basic Info')")
+                        if hs_btn.count() == 0 or not hs_btn.first.is_visible():
+                            click_box_with_arrow(page)
+                            time.sleep(0.5)
+
+                        if hs_btn.count() > 0 and hs_btn.first.is_visible():
+                            try:
+                                hs_btn.first.click()
+                            except Exception:
+                                try:
+                                    hs_btn.first.click(force=True)
+                                except Exception:
+                                    pass
+
+                        try:
+                            target.evaluate("""
+                            () => {
+                                const s = document.createElement('script');
+                                s.textContent = "if (typeof fn_basicInfo === 'function') { fn_basicInfo(); }";
+                                (document.head || document.documentElement).appendChild(s);
+                                s.remove();
+                            }
+                            """)
+                        except Exception as pe:
+                            if _is_crash_exception(pe):
+                                raise _TabCrashError(f"Browser tab crashed (Aw, Snap!) opening Basic Info at Customer ID {current_str}: {pe}")
+
+                        for _ in range(10):
+                            if not sleep_interruptible(0.4):
+                                if stall_triggered_event.is_set():
+                                    _check_watchdog_and_crash(current_str)
+                                raise InterruptedError("Stopped by user.")
+                            popup_page, popup_frame, is_sep_win = find_basic_info_popup(page)
+                            if popup_frame:
+                                break
+
+                        if popup_frame:
+                            break
+                        else:
+                            add_log(f"  Retrying Basic Info popup for {current_str}...")
+                            click_box_with_arrow(page)
+                            time.sleep(0.5)
+
+                    if grid_status == "NO_DATA":
+                        last_completed_num = current_num
+                        checked_cnt = idx + 1
+                        update_prog(checked_cnt, count, len(extracted_records))
+                        emit_live_progress(range_label, checked_cnt, count, len(extracted_records), last_saved_customer_id or current_str, session_code)
                         continue
 
                     if not sleep_interruptible(0.5):
+                        if stall_triggered_event.is_set():
+                            _check_watchdog_and_crash(current_str)
+                        run_outcome = "paused"
                         break
 
-                    # Step H: Click 'HS Basic Info' (javascript:fn_basicInfo())
-                    hs_btn = target.locator("a[href*='fn_basicInfo' i], a:has-text('HS Basic Info')")
-                    if hs_btn.count() == 0 or not hs_btn.first.is_visible():
-                        click_box_with_arrow(page)
-                        time.sleep(0.5)
-
-                    if hs_btn.count() > 0 and hs_btn.first.is_visible():
-                        try:
-                            hs_btn.first.click()
-                        except Exception:
-                            try:
-                                hs_btn.first.click(force=True)
-                            except Exception:
-                                pass
-
+                    # Step I: Non-blocking unmask of NRIC Stars
                     try:
-                        target.evaluate("""
+                        popup_frame.evaluate("""
                         () => {
-                            const s = document.createElement('script');
-                            s.textContent = "if (typeof fn_basicInfo === 'function') { fn_basicInfo(); }";
-                            (document.head || document.documentElement).appendChild(s);
-                            s.remove();
+                            document.querySelectorAll('[data-s1a-nric]').forEach(e => e.removeAttribute('data-s1a-nric'));
+                            const cells = Array.from(document.querySelectorAll('th, td, label, span'));
+                            for (const cell of cells) {
+                                const t = (cell.innerText || '').trim().toLowerCase().replace(/[:*]/g, '').replace(/\\s+/g, ' ').trim();
+                                if (t === 'nric/company no' || t === 'nric / company no' || t === 'nric' || t === 'ic no') {
+                                    const next = cell.nextElementSibling;
+                                    if (next) {
+                                        next.setAttribute('data-s1a-nric', 'true');
+                                        const targets = [next, ...Array.from(next.querySelectorAll('*'))];
+                                        for (const el of targets) {
+                                            ['mouseover', 'mouseenter', 'mousemove'].forEach(evt => {
+                                                el.dispatchEvent(new MouseEvent(evt, { bubbles: true, cancelable: true, view: window }));
+                                            });
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
                         }
                         """)
-                    except Exception:
-                        pass
+                        nric_target = popup_frame.locator("[data-s1a-nric='true']").first
+                        if nric_target.count() > 0:
+                            try:
+                                nric_target.hover(force=True, timeout=1200)
+                            except Exception:
+                                pass
+                    except Exception as ne:
+                        if _is_crash_exception(ne):
+                            raise _TabCrashError(f"Browser tab crashed (Aw, Snap!) unmasking NRIC at Customer ID {current_str}: {ne}")
 
-                    pass
-
-                    for _ in range(10):
-                        if not sleep_interruptible(0.4):
-                            break
-                        popup_page, popup_frame, is_sep_win = find_basic_info_popup(page)
-                        if popup_frame:
-                            break
-
-                    if popup_frame:
-                        pass
+                    if not sleep_interruptible(1.0):
+                        if stall_triggered_event.is_set():
+                            _check_watchdog_and_crash(current_str)
+                        run_outcome = "paused"
                         break
-                    else:
-                        add_log(f"  Retrying Basic Info popup for {current_str}...")
-                        click_box_with_arrow(page)
-                        time.sleep(0.5)
 
-                if grid_status == "NO_DATA":
-                    last_completed_num = current_num
-                    checked_cnt = idx + 1
-                    update_prog(checked_cnt, count, len(extracted_records))
-                    emit_live_progress(range_label, checked_cnt, count, len(extracted_records), current_str, session_code)
-                    continue
-
-                if not sleep_interruptible(0.5):
-                    break
-
-                # Step I: Non-blocking unmask of NRIC Stars
-                try:
-                    popup_frame.evaluate("""
+                    # Step J: Scoped Scrape ONLY inside the Basic Info popup container (NEVER background AUIGrid headers!)
+                    scraped = popup_frame.evaluate("""
                     () => {
-                        document.querySelectorAll('[data-s1a-nric]').forEach(e => e.removeAttribute('data-s1a-nric'));
-                        const cells = Array.from(document.querySelectorAll('th, td, label, span'));
-                        for (const cell of cells) {
-                            const t = (cell.innerText || '').trim().toLowerCase().replace(/[:*]/g, '').replace(/\\s+/g, ' ').trim();
-                            if (t === 'nric/company no' || t === 'nric / company no' || t === 'nric' || t === 'ic no') {
-                                const next = cell.nextElementSibling;
-                                if (next) {
-                                    next.setAttribute('data-s1a-nric', 'true');
-                                    const targets = [next, ...Array.from(next.querySelectorAll('*'))];
-                                    for (const el of targets) {
-                                        ['mouseover', 'mouseenter', 'mousemove'].forEach(evt => {
-                                            el.dispatchEvent(new MouseEvent(evt, { bubbles: true, cancelable: true, view: window }));
-                                        });
-                                    }
-                                    break;
+                        const res = { order_no: '', cust_name: '', nric: '', product: '' };
+
+                        // Find the exact popup container or table that holds 'NRIC/Company No'
+                        let modalRoot = null;
+                        const allTh = Array.from(document.querySelectorAll('th, td, label'));
+                        for (const el of allTh) {
+                            const t = (el.textContent || '').trim().toLowerCase().replace(/[:*]/g, '').replace(/\\s+/g, ' ').trim();
+                            if (t === 'nric/company no' || t === 'nric / company no') {
+                                modalRoot = el.closest('.popup_wrap, .pop_wrap, .layer_pop, .pop_body, table') || document;
+                                // If closest was just the single table, try its parent container in case popup has multiple tables
+                                if (modalRoot.tagName === 'TABLE' && modalRoot.parentElement) {
+                                    modalRoot = modalRoot.parentElement;
                                 }
+                                break;
                             }
                         }
+                        if (!modalRoot) modalRoot = document;
+
+                        const getValFromModal = (labels) => {
+                            const cells = Array.from(modalRoot.querySelectorAll('th, td, label'));
+                            for (const cell of cells) {
+                                // Never match inside AUIGrid header/body panels
+                                if (cell.closest('.aui-grid, .aui-grid-header-panel, .aui-grid-body-panel')) continue;
+                                const labelTxt = (cell.textContent || cell.innerText || '').trim().toLowerCase().replace(/[:*]/g, '').replace(/\\s+/g, ' ').trim();
+                                for (const targetLbl of labels) {
+                                    if (labelTxt === targetLbl) {
+                                        const next = cell.nextElementSibling;
+                                        if (next && next.tagName === 'TD') {
+                                            const inp = next.querySelector('input, select, textarea');
+                                            const val = inp ? (inp.value || '').trim() : (next.textContent || next.innerText || '').replace(/\\s+/g, ' ').trim();
+                                            if (val) return val;
+                                        }
+                                    }
+                                }
+                            }
+                            return '';
+                        };
+
+                        res.order_no = getValFromModal(['order no', 'order no.', 'sales order', 'order number']);
+                        res.cust_name = getValFromModal(['customer name', 'cust name', 'name']);
+                        res.nric = getValFromModal(['nric/company no', 'nric / company no', 'nric', 'ic no', 'nric / passport', 'new ic']);
+                        res.product = getValFromModal(['product', 'product name', 'model', 'stk desc']);
+                        return res;
                     }
                     """)
-                    nric_target = popup_frame.locator("[data-s1a-nric='true']").first
-                    if nric_target.count() > 0:
-                        try:
-                            nric_target.hover(force=True, timeout=1200)
-                        except Exception:
-                            pass
-                    pass
-                except Exception:
-                    pass
-
-                if not sleep_interruptible(1.0):
-                    break
-
-                # Step J: Scoped Scrape ONLY inside the Basic Info popup container (NEVER background AUIGrid headers!)
-                scraped = popup_frame.evaluate("""
-                () => {
-                    const res = { order_no: '', cust_name: '', nric: '', product: '' };
-
-                    // Find the exact popup container or table that holds 'NRIC/Company No'
-                    let modalRoot = null;
-                    const allTh = Array.from(document.querySelectorAll('th, td, label'));
-                    for (const el of allTh) {
-                        const t = (el.textContent || '').trim().toLowerCase().replace(/[:*]/g, '').replace(/\\s+/g, ' ').trim();
-                        if (t === 'nric/company no' || t === 'nric / company no') {
-                            modalRoot = el.closest('.popup_wrap, .pop_wrap, .layer_pop, .pop_body, table') || document;
-                            // If closest was just the single table, try its parent container in case popup has multiple tables
-                            if (modalRoot.tagName === 'TABLE' && modalRoot.parentElement) {
-                                modalRoot = modalRoot.parentElement;
-                            }
-                            break;
-                        }
-                    }
-                    if (!modalRoot) modalRoot = document;
-
-                    const getValFromModal = (labels) => {
-                        const cells = Array.from(modalRoot.querySelectorAll('th, td, label'));
-                        for (const cell of cells) {
-                            // Never match inside AUIGrid header/body panels
-                            if (cell.closest('.aui-grid, .aui-grid-header-panel, .aui-grid-body-panel')) continue;
-                            const labelTxt = (cell.textContent || cell.innerText || '').trim().toLowerCase().replace(/[:*]/g, '').replace(/\\s+/g, ' ').trim();
-                            for (const targetLbl of labels) {
-                                if (labelTxt === targetLbl) {
-                                    const next = cell.nextElementSibling;
-                                    if (next && next.tagName === 'TD') {
-                                        const inp = next.querySelector('input, select, textarea');
-                                        const val = inp ? (inp.value || '').trim() : (next.textContent || next.innerText || '').replace(/\\s+/g, ' ').trim();
-                                        if (val) return val;
-                                    }
-                                }
-                            }
-                        }
-                        return '';
-                    };
-
-                    res.order_no = getValFromModal(['order no', 'order no.', 'sales order', 'order number']);
-                    res.cust_name = getValFromModal(['customer name', 'cust name', 'name']);
-                    res.nric = getValFromModal(['nric/company no', 'nric / company no', 'nric', 'ic no', 'nric / passport', 'new ic']);
-                    res.product = getValFromModal(['product', 'product name', 'model', 'stk desc']);
-                    return res;
-                }
-                """)
+                except (_TabCrashError, _StallTimeoutError, InterruptedError):
+                    raise
+                except Exception as iter_exc:
+                    if _is_crash_exception(iter_exc):
+                        raise _TabCrashError(f"Browser tab crashed (Aw, Snap!) at Customer ID {current_str}: {iter_exc}")
+                    raise
 
                 rec = {
                     "Customer ID": current_str,
@@ -1388,6 +1552,8 @@ def extraction_worker(start_num, count):
                 }
                 extracted_records.append(rec)
                 save_to_excel(extracted_records, excel_filepath)
+                last_extract_ts[0] = time.time()
+                last_saved_customer_id = current_str
                 add_log(f"✅ Saved {current_str} | Order: {scraped['order_no']} | {scraped['cust_name']} | {scraped['nric']} | {scraped['product']}")
 
                 # Step K: Click CLOSE on the Popup and verify closed
@@ -1402,25 +1568,74 @@ def extraction_worker(start_num, count):
                 update_prog(checked_cnt, count, len(extracted_records))
                 emit_live_progress(
                     range_label, checked_cnt, count, len(extracted_records), current_str, session_code,
-                    new_id_entry={"customer_id": current_str, "order_no": scraped.get("order_no", "")},
+                    new_id_entry={"customer_id": current_str, "order_no": scraped.get("order_no", ""), "saved": True},
                 )
                 if not sleep_interruptible(0.6):
+                    if stall_triggered_event.is_set():
+                        _check_watchdog_and_crash(current_str)
                     run_outcome = "paused"
                     break
 
+            watchdog_stop_event.set()
             try:
                 context.close()
                 browser.close()
             except Exception:
                 pass
+    except _TabCrashError as ce:
+        run_outcome = "crashed"
+        error_trace = str(ce)
+        add_log(f"💥 {ce} Stopping extraction, saving {len(extracted_records)} rows to Excel & ringing alert bell...")
+        with state_lock:
+            state["status_mode"] = "error"
+            state["status_alert"] = f"Tab Crashed (Aw, Snap!) at ID {last_current_str} — saved {len(extracted_records)} rows."
+        play_alert_bell("Sosumi")
+        bell_already_rung = True
+    except _StallTimeoutError as ste:
+        run_outcome = "stalled"
+        error_trace = str(ste)
+        add_log(f"⏱️ {ste}")
+        with state_lock:
+            state["status_mode"] = "stalled"
+            state["status_alert"] = f"Stalled >2m (Auto-Stopped) — saved {len(extracted_records)} rows (Last ID: {last_saved_customer_id or 'None'})."
+        play_alert_bell("Glass")
+        bell_already_rung = True
     except InterruptedError:
-        run_outcome = "paused"
-        add_log("Stopped by user.")
+        if stall_triggered_event.is_set():
+            run_outcome = "stalled"
+            error_trace = (
+                f"S1 stalled for >2 minutes (120s) with zero new rows extracted. "
+                f"Stopped automatically & saved {len(extracted_records)} rows. "
+                f"Last extracted Customer ID: {last_saved_customer_id or 'None'}."
+            )
+            add_log(f"⏱️ {error_trace}")
+            with state_lock:
+                state["status_mode"] = "stalled"
+                state["status_alert"] = f"Stalled >2m (Auto-Stopped) — saved {len(extracted_records)} rows (Last ID: {last_saved_customer_id or 'None'})."
+            play_alert_bell("Glass")
+            bell_already_rung = True
+        else:
+            run_outcome = "paused"
+            add_log("Stopped by user.")
     except Exception as e:
-        run_outcome = "error"
-        error_trace = traceback.format_exc()
-        add_log(f"{e}")
+        if _is_crash_exception(e) or page_crashed_event.is_set():
+            run_outcome = "crashed"
+            error_trace = f"Browser tab crashed (Aw, Snap!) at Customer ID {last_current_str}: {e}"
+            add_log(f"💥 {error_trace} Saving {len(extracted_records)} rows to Excel & ringing alert bell...")
+            with state_lock:
+                state["status_mode"] = "error"
+                state["status_alert"] = f"Tab Crashed (Aw, Snap!) at ID {last_current_str} — saved {len(extracted_records)} rows."
+            play_alert_bell("Sosumi")
+            bell_already_rung = True
+        else:
+            run_outcome = "error"
+            error_trace = traceback.format_exc()
+            add_log(f"🚨 Error: {e}")
+            with state_lock:
+                state["status_mode"] = "error"
+                state["status_alert"] = f"Error stopped batch — saved {len(extracted_records)} rows."
     finally:
+        watchdog_stop_event.set()
         if caffeinate_proc:
             try:
                 caffeinate_proc.terminate()
@@ -1429,28 +1644,63 @@ def extraction_worker(start_num, count):
         if extracted_records:
             save_to_excel(extracted_records, excel_filepath)
             # Auto-open Excel immediately when stopped or finished!
-            if sys.platform == "darwin" and os.path.exists(excel_filepath):
-                try:
-                    subprocess.Popen(["open", excel_filepath])
+            if os.path.exists(excel_filepath):
+                if open_path_os(excel_filepath):
                     add_log(f"[System] Auto-opened Excel file: {excel_filename}")
-                except Exception:
-                    pass
         if last_completed_num >= start_num:
             save_history_record(start_num, last_completed_num, len(extracted_records), excel_filename)
         with state_lock:
-            if state["stop_requested"] and run_outcome != "error":
+            if state["stop_requested"] and run_outcome not in ("error", "crashed", "stalled"):
                 run_outcome = "paused"
             state["is_running"] = False
             state["is_paused"] = False
             state["stop_requested"] = False
         rem_ids = flush_pending_recent_ids()
-        if run_outcome == "paused":
-            emit_telemetry("stopped", "Stopped", range_label, current=checked_cnt, total=count, saved=len(extracted_records), current_item=last_current_str, send_telegram=True, session_code=session_code, recent_ids=rem_ids)
+        if run_outcome == "crashed":
+            emit_telemetry(
+                "crashed", "Crashed", range_label,
+                current=checked_cnt, total=count, saved=len(extracted_records),
+                current_item=last_saved_customer_id or last_current_str,
+                last_extracted_id=last_saved_customer_id or "None",
+                error_trace=error_trace, send_telegram=True,
+                session_code=session_code, recent_ids=rem_ids,
+            )
+        elif run_outcome == "stalled":
+            emit_telemetry(
+                "stalled", "Stalled", range_label,
+                current=checked_cnt, total=count, saved=len(extracted_records),
+                current_item=last_saved_customer_id or last_current_str,
+                last_extracted_id=last_saved_customer_id or "None",
+                error_trace=error_trace, send_telegram=True,
+                session_code=session_code, recent_ids=rem_ids,
+            )
+        elif run_outcome == "paused":
+            emit_telemetry(
+                "stopped", "Stopped", range_label,
+                current=checked_cnt, total=count, saved=len(extracted_records),
+                current_item=last_saved_customer_id or last_current_str,
+                last_extracted_id=last_saved_customer_id,
+                send_telegram=True, session_code=session_code, recent_ids=rem_ids,
+            )
         elif run_outcome == "error":
-            emit_telemetry("error", "Error", range_label, current=checked_cnt, total=count, saved=len(extracted_records), current_item=last_current_str, error_trace=error_trace, send_telegram=True, session_code=session_code, recent_ids=rem_ids)
+            emit_telemetry(
+                "error", "Error", range_label,
+                current=checked_cnt, total=count, saved=len(extracted_records),
+                current_item=last_saved_customer_id or last_current_str,
+                last_extracted_id=last_saved_customer_id,
+                error_trace=error_trace, send_telegram=True,
+                session_code=session_code, recent_ids=rem_ids,
+            )
         else:
-            emit_telemetry("completed", "Completed", range_label, current=checked_cnt, total=count, saved=len(extracted_records), current_item=last_current_str, send_telegram=True, session_code=session_code, recent_ids=rem_ids)
-        play_ding()
+            emit_telemetry(
+                "completed", "Completed", range_label,
+                current=checked_cnt, total=count, saved=len(extracted_records),
+                current_item=last_saved_customer_id or last_current_str,
+                last_extracted_id=last_saved_customer_id,
+                send_telegram=True, session_code=session_code, recent_ids=rem_ids,
+            )
+        if not bell_already_rung:
+            play_ding()
         add_log("[System] Ready for next session.")
 
 HTML_PAGE = """<!DOCTYPE html>
@@ -1459,6 +1709,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>E-trust Extractor S1</title>
+<link rel="icon" type="image/png" href="/logo.png">
 <style>
   :root {
     --bg: #060b16;
@@ -1929,6 +2180,26 @@ HTML_PAGE = """<!DOCTYPE html>
     background: #10b981;
     color: #10b981;
     box-shadow: 0 0 10px rgba(16, 185, 129, 0.75);
+  }
+  .status-pill.state-error {
+    color: #fda4af;
+    border-color: rgba(244, 63, 94, 0.5);
+    background: rgba(244, 63, 94, 0.16);
+  }
+  .status-pill.state-error .live-dot {
+    background: #f43f5e;
+    color: #f43f5e;
+    box-shadow: 0 0 10px rgba(244, 63, 94, 0.8);
+  }
+  .status-pill.state-stalled {
+    color: #fdba74;
+    border-color: rgba(249, 115, 22, 0.5);
+    background: rgba(249, 115, 22, 0.16);
+  }
+  .status-pill.state-stalled .live-dot {
+    background: #f97316;
+    color: #f97316;
+    box-shadow: 0 0 10px rgba(249, 115, 22, 0.8);
   }
 
   /* Metrics & GPU-Accelerated Gradient Progress Bar */
@@ -2554,6 +2825,12 @@ function updateLiveStatusPill(data) {
   } else if (data.is_running) {
     mode = 'extracting';
     text = 'Extracting';
+  } else if (data.status_mode === 'error') {
+    mode = 'error';
+    text = 'Tab Crashed';
+  } else if (data.status_mode === 'stalled') {
+    mode = 'stalled';
+    text = 'Stalled (Stopped)';
   } else if (p.total > 0 && p.current >= p.total) {
     mode = 'completed';
     text = 'Completed';
@@ -2568,6 +2845,10 @@ function updateLiveStatusPill(data) {
 
   if (lastStatusKey === 'extracting' && mode === 'completed') {
     showToast('Extraction completed! Excel saved.', 'success', 4000);
+  } else if (lastStatusKey === 'extracting' && mode === 'error') {
+    showToast(data.status_alert || 'Browser tab crashed! Partial Excel saved.', 'error', 5500);
+  } else if (lastStatusKey === 'extracting' && mode === 'stalled') {
+    showToast(data.status_alert || 'Stalled >2 min — auto-stopped & saved partial Excel.', 'warn', 5500);
   }
   lastStatusKey = mode;
 }
@@ -2713,7 +2994,8 @@ async function applyPendingUpdate() {
 
 function classifyLog(line) {
   if (line.includes('✅')) return 'ok';
-  if (line.includes('⚠️') || line.toLowerCase().includes('warning') || line.toLowerCase().includes('stopped')) return 'warn';
+  if (line.includes('💥') || line.includes('🚨') || line.toLowerCase().includes('crashed')) return 'warn';
+  if (line.includes('⚠️') || line.includes('⏱️') || line.toLowerCase().includes('warning') || line.toLowerCase().includes('stopped') || line.toLowerCase().includes('stalled')) return 'warn';
   if (line.includes('[System]')) return 'sys';
   return '';
 }
@@ -2814,9 +3096,9 @@ async function fetchStatus() {
       animateCounter('saved', 'mSaved', p.saved || 0, 0);
       animateCounter('pct', 'mPct', p.percent || 0, 1);
       document.getElementById('mEta').textContent = p.eta || '--:--';
-      document.getElementById('pText').textContent = p.total > 0
-        ? `${p.current} of ${p.total} IDs checked`
-        : 'Ready to extract';
+      document.getElementById('pText').textContent = (!data.is_running && data.status_alert)
+        ? data.status_alert
+        : (p.total > 0 ? `${p.current} of ${p.total} IDs checked` : 'Ready to extract');
       const frac = Math.max(0, Math.min(1, (Number(p.percent) || 0) / 100));
       document.getElementById('pBar').style.transform = `scaleX(${frac})`;
     }
@@ -2998,6 +3280,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "is_running": state["is_running"],
                 "is_paused": state["is_paused"],
                 "stop_requested": state["stop_requested"],
+                "status_mode": state.get("status_mode", ""),
+                "status_alert": state.get("status_alert", ""),
                 "logs": list(state["logs"]),
                 "last_id": state["last_id"],
                 "history": list(state["history"]),
@@ -3012,8 +3296,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             fname = qs.get("file", [""])[0]
             full_path = os.path.join(EXCEL_DIR, os.path.basename(fname))
             if fname and os.path.exists(full_path):
-                if sys.platform == "darwin":
-                    subprocess.Popen(["open", full_path])
+                open_path_os(full_path)
                 self._send_json({"ok": True})
             else:
                 self._send_json({"ok": False}, 404)

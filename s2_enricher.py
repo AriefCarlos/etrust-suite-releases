@@ -47,6 +47,8 @@ state = {
     "is_running": False,
     "is_paused": False,
     "stop_requested": False,
+    "status_mode": "",
+    "status_alert": "",
     "logs": ["[System] Ready. Upload an Excel sheet to begin."],
     "progress": {"current": 0, "total": 0, "percent": 0, "eta": "Waiting to start..."},
     "uploaded_filename": None,
@@ -61,6 +63,7 @@ _telemetry_lock = threading.Lock()
 _last_live_emit = [0.0]
 _last_cmd_poll = [0.0]
 _pending_recent_ids = []
+STALL_WATCHDOG_SEC = 120.0
 
 def add_log(msg):
     timestamp = datetime.now().strftime("%H:%M:%S")
@@ -328,6 +331,8 @@ def _format_telegram_html(payload):
         "paused": "⏸️ <b>Paused / Stopped</b>",
         "stopped": "🛑 <b>Stopped</b>",
         "completed": "✅ <b>Completed</b>",
+        "stalled": "⏱️ <b>Stalled (&gt;2 min) — Auto-Stopped</b>",
+        "skip_limit": "🔔 <b>Stopped (30 Consecutive Skips)</b>",
         "error": "🚨 <b>Error / Bug Alert</b>",
     }
     header = badge_map.get(ev, f"ℹ️ <b>{_html.escape(str(ev).title())}</b>")
@@ -348,7 +353,8 @@ def _format_telegram_html(payload):
     err = (payload.get("error") or "").strip()
     if err:
         snippet = err[-750:] if len(err) > 750 else err
-        lines.append(f"🧨 <b>Error Trace:</b>\n<pre>{_html.escape(snippet)}</pre>")
+        lbl = "📌 <b>Alert Details:</b>" if ev in ("stalled", "skip_limit") else "🧨 <b>Error Trace:</b>"
+        lines.append(f"{lbl}\n<pre>{_html.escape(snippet)}</pre>")
     lines.append(f"🕒 <i>{_html.escape(payload.get('timestamp', ''))}</i>")
     return "\n".join(lines)
 
@@ -528,6 +534,20 @@ def _count_excel_rows_readonly(filepath):
             pending_rows += 1
     return total_rows, pending_rows, total_rows - pending_rows
 
+def open_path_os(path):
+    try:
+        if not path or not os.path.exists(path):
+            return False
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        elif sys.platform.startswith("win"):
+            os.startfile(path)
+        else:
+            subprocess.Popen(["xdg-open", path])
+        return True
+    except Exception:
+        return False
+
 def get_device_id():
     try:
         if sys.platform == "darwin":
@@ -535,6 +555,12 @@ def get_device_id():
             hw_uuid = subprocess.check_output(cmd, shell=True, text=True).strip()
             if hw_uuid:
                 return hashlib.sha256(hw_uuid.encode()).hexdigest()[:8].upper()
+        elif sys.platform.startswith("win"):
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography") as k:
+                mguid, _ = winreg.QueryValueEx(k, "MachineGuid")
+                if mguid and str(mguid).strip():
+                    return hashlib.sha256(str(mguid).strip().encode()).hexdigest()[:8].upper()
     except Exception:
         pass
     node = str(uuid.getnode())
@@ -768,6 +794,25 @@ def play_ding():
     except Exception:
         pass
 
+def play_alert_bell(sound="Glass"):
+    """Ring a loud macOS system bell (Glass.aiff / Sosumi.aiff) with cross-platform fallback."""
+    try:
+        if sys.platform == "darwin":
+            preferred = f"/System/Library/Sounds/{sound}.aiff"
+            fallback = "/System/Library/Sounds/Sosumi.aiff" if sound == "Glass" else "/System/Library/Sounds/Glass.aiff"
+            sound_file = preferred if os.path.exists(preferred) else (fallback if os.path.exists(fallback) else "")
+            if sound_file:
+                subprocess.Popen(["afplay", sound_file])
+                return
+            play_ding()
+        elif sys.platform == "win32":
+            import winsound
+            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+        else:
+            play_ding()
+    except Exception:
+        play_ding()
+
 def _normalize_malaysian_ic(val):
     s = str(val or "").strip()
     if not s or s.lower() == "nan":
@@ -863,7 +908,7 @@ def has_visible_item(page, label_text, sidebar_only=False):
                     const rect = el.getBoundingClientRect();
                     if (rect.height > 70) continue;
                     if (sidebarOnly && rect.left > 320 && !el.closest('.lnb, .sidebar, .menu, #leftMenu, [class*="menu" i]')) continue;
-                    const clean = (el.innerText || el.textContent || '').replace(/[•·>▸▹]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    const clean = (el.innerText || el.textContent || '').replace(/[•·>▸▹]/g, '').replace(/\\s+/g, ' ').trim().toLowerCase();
                     if (clean === normTarget) return true;
                 }
                 return false;
@@ -890,7 +935,7 @@ def single_physical_click(page, label_text, sidebar_only=False):
                     const rect = el.getBoundingClientRect();
                     if (rect.height > 70) continue;
                     if (sidebarOnly && rect.left > 320 && !el.closest('.lnb, .sidebar, .menu, #leftMenu, [class*="menu" i]')) continue;
-                    const clean = (el.innerText || el.textContent || '').replace(/[•·>▸▹]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    const clean = (el.innerText || el.textContent || '').replace(/[•·>▸▹]/g, '').replace(/\\s+/g, ' ').trim().toLowerCase();
                     if (clean === normTarget) {
                         const targetEl = (el.tagName === 'SPAN' && el.closest('a, button, li')) ? el.closest('a, button, li') : el;
                         let priority = (targetEl.tagName === 'A' || targetEl.tagName === 'BUTTON') ? 0 : 1;
@@ -1196,7 +1241,8 @@ def extract_phones_from_latest_contact_row(page):
                         try:
                             cell_loc = f.locator(f"[data-enricher-phone='{tag}']").first
                             if cell_loc.count() > 0 and cell_loc.is_visible():
-                                subprocess.run("pbcopy < /dev/null", shell=True)
+                                if sys.platform == "darwin":
+                                    subprocess.run("pbcopy < /dev/null", shell=True)
                                 cell_loc.scroll_into_view_if_needed(timeout=1500)
                                 cell_loc.hover(timeout=1500)
                                 time.sleep(0.35)
@@ -1221,9 +1267,14 @@ def extract_phones_from_latest_contact_row(page):
                                 if not hovered_val:
                                     cell_loc.click(timeout=1500)
                                     time.sleep(0.25)
-                                    page.keyboard.press("Meta+C")
+                                    page.keyboard.press("Meta+C" if sys.platform == "darwin" else "Control+C")
                                     time.sleep(0.25)
-                                    clip = subprocess.check_output("pbpaste", shell=True, text=True).strip()
+                                    if sys.platform == "darwin":
+                                        clip = subprocess.check_output("pbpaste", shell=True, text=True).strip()
+                                    elif sys.platform.startswith("win"):
+                                        clip = subprocess.check_output(["powershell", "-NoProfile", "-Command", "Get-Clipboard"], text=True).strip()
+                                    else:
+                                        clip = ""
                                     if clip and "*" not in clip and any(c.isdigit() for c in clip):
                                         hovered_val = clip
 
@@ -1358,9 +1409,16 @@ def close_modals_and_return_to_ekeyin_page(page):
         time.sleep(0.5)
     return False
 
+class _S2StallWatchdogStop(Exception):
+    pass
+
+class _S2SkipLimitStop(Exception):
+    pass
+
 def extraction_worker(filepath):
     caffeinate_proc = None
     output_filepath = None
+    output_filename = ""
     df = None
     session_code = generate_session_code()
     file_label = os.path.basename(filepath)
@@ -1370,6 +1428,13 @@ def extraction_worker(filepath):
     current_done = 0
     saved_in_session = 0
     last_nric = ""
+    stall_triggered_event = threading.Event()
+    watchdog_stop_event = threading.Event()
+    last_progress_ts = [time.time()]
+
+    with state_lock:
+        state["status_mode"] = ""
+        state["status_alert"] = ""
     with _telemetry_lock:
         _last_live_emit[0] = 0.0
         _pending_recent_ids.clear()
@@ -1419,7 +1484,7 @@ def extraction_worker(filepath):
         if not pending_indices:
             add_log("All rows in this Excel file already have phone numbers in Column F or G!")
             save_enriched_excel(df, output_filepath)
-            subprocess.Popen(["open", output_filepath])
+            open_path_os(output_filepath)
             with state_lock:
                 state["is_running"] = False
             return
@@ -1436,6 +1501,7 @@ def extraction_worker(filepath):
             )
             context = browser.new_context(no_viewport=True)
             page = context.new_page()
+            page.set_default_timeout(15000)
             page.goto("https://etrust.my.coway.com", wait_until="domcontentloaded", timeout=60000)
 
             add_log("Waiting for manual login & Authenticator verification...")
@@ -1494,6 +1560,33 @@ def extraction_worker(filepath):
 
             batch_start_time = time.time()
             completed_in_session = 0
+            add_log("Enrichment active (2-min stall watchdog & 10/20/30 skip escalation enabled).")
+
+            # Start 2-minute (120s) stall watchdog once enrichment loop begins
+            last_progress_ts[0] = time.time()
+            def _s2_stall_watchdog():
+                while not watchdog_stop_event.wait(2.0):
+                    with state_lock:
+                        if not state["is_running"] or state["stop_requested"]:
+                            return
+                        paused = state["is_paused"]
+                    if paused:
+                        last_progress_ts[0] = time.time()
+                        continue
+                    if (time.time() - last_progress_ts[0]) >= STALL_WATCHDOG_SEC:
+                        stall_triggered_event.set()
+                        with state_lock:
+                            state["stop_requested"] = True
+                        return
+            threading.Thread(target=_s2_stall_watchdog, daemon=True).start()
+
+            def _check_s2_stall():
+                if stall_triggered_event.is_set() or (time.time() - last_progress_ts[0]) >= STALL_WATCHDOG_SEC:
+                    stall_triggered_event.set()
+                    raise _S2StallWatchdogStop(
+                        f"S2 stalled for >2 minutes (120s) without progress. "
+                        f"Auto-stopped & saved partial Excel ({output_filename}) with {saved_in_session} enriched rows."
+                    )
 
             consecutive_skips = 0
             def _record_row_outcome(saved):
@@ -1502,15 +1595,31 @@ def extraction_worker(filepath):
                     consecutive_skips = 0
                 else:
                     consecutive_skips += 1
-                    if consecutive_skips % 5 == 0:
-                        add_log(f'⚠️ Alert: {consecutive_skips} consecutive rows skipped — ringing bell to check!')
-                        play_ding()
+                    if consecutive_skips == 10:
+                        add_log("⚠️ Warning: 10 consecutive numbers skipped! Ringing bell — please monitor browser.")
+                        play_alert_bell("Glass")
+                    elif consecutive_skips == 20:
+                        add_log("⚠️ Warning: 20 consecutive numbers skipped! Ringing bell — S2 will auto-stop at 30 skips.")
+                        play_alert_bell("Glass")
+                    elif consecutive_skips >= 30:
+                        add_log("🛑 Auto-Stop: 30 consecutive numbers skipped! Force-stopping enrichment & saving Excel...")
+                        play_alert_bell("Sosumi")
+                        raise _S2SkipLimitStop(
+                            f"S2 stopped automatically after 30 consecutive skipped numbers. "
+                            f"Saved partial Excel ({output_filename}) with {saved_in_session} enriched rows."
+                        )
+
             for pos, idx in enumerate(pending_indices):
                 row_saved_this_iter = False
+                _check_s2_stall()
                 if not wait_if_remotely_paused(file_label, current_done, total_rows, saved_in_session, last_nric, session_code):
+                    if stall_triggered_event.is_set():
+                        _check_s2_stall()
                     raise InterruptedError("Stopped by remote command.")
                 with state_lock:
                     if state["stop_requested"]:
+                        if stall_triggered_event.is_set():
+                            _check_s2_stall()
                         raise InterruptedError("Stopped by user.")
 
                 raw_nric = str(df.iloc[idx, 3]).strip()
@@ -1535,6 +1644,7 @@ def extraction_worker(filepath):
                 if not is_nric_entry_popup_open(page):
                     add_log(f"FAILED: Could not open NEW popup for Row {idx+1} (NRIC: {clean_nric}). Skipping row.")
                     _record_row_outcome(False)
+                    _check_s2_stall()
                     continue
 
                 add_log(f"[Row {idx+1}/{total_rows}] Entering NRIC: {clean_nric} & SOF: AAA_...")
@@ -1542,6 +1652,7 @@ def extraction_worker(filepath):
                     add_log(f"FAILED: Could not type NRIC/SOF for Row {idx+1} ({clean_nric}).")
                     close_modals_and_return_to_ekeyin_page(page)
                     _record_row_outcome(False)
+                    _check_s2_stall()
                     continue
 
                 time.sleep(0.4)
@@ -1553,6 +1664,7 @@ def extraction_worker(filepath):
                     add_log(f"New Customer popup detected for {clean_nric}. Clicked Cancel.")
                     df.iloc[idx, 5] = "NEW_CUSTOMER"
                     save_enriched_excel(df, output_filepath)
+                    last_progress_ts[0] = time.time()
                     time.sleep(0.8)
                     close_modals_and_return_to_ekeyin_page(page)
                 else:
@@ -1578,6 +1690,7 @@ def extraction_worker(filepath):
                             df.iloc[idx, 6] = t2_val
                             row_saved_this_iter = True
                             saved_in_session += 1
+                            last_progress_ts[0] = time.time()
                             with state_lock:
                                 state['latest_df'] = df.copy()
                                 state['latest_output_file'] = output_filepath
@@ -1591,7 +1704,6 @@ def extraction_worker(filepath):
                         add_log(f"FAILED: 'Select Another Contact' button not found for {clean_nric}.")
                         close_modals_and_return_to_ekeyin_page(page)
 
-                _record_row_outcome(row_saved_this_iter)
                 completed_in_session += 1
                 current_done = already_done + completed_in_session
                 remaining = len(pending_indices) - completed_in_session
@@ -1609,41 +1721,102 @@ def extraction_worker(filepath):
                     }
                 cid_val = str(df.iloc[idx, 0]).strip() if len(df.columns) > 0 else ""
                 ord_val = str(df.iloc[idx, 1]).strip() if len(df.columns) > 1 else ""
-                id_entry = {"customer_id": cid_val, "order_no": ord_val, "nric": clean_nric} if row_saved_this_iter else None
+                id_entry = {"customer_id": cid_val, "order_no": ord_val, "nric": clean_nric, "saved": True} if row_saved_this_iter else None
                 emit_live_progress(file_label, current_done, total_rows, saved_in_session, clean_nric, session_code, new_id_entry=id_entry)
 
+                _record_row_outcome(row_saved_this_iter)
+                _check_s2_stall()
+
+            watchdog_stop_event.set()
             add_log(f"Session finished! Saved to {output_filename}")
             play_ding()
             save_enriched_excel(df, output_filepath)
-            subprocess.Popen(["open", output_filepath])
-            browser.close()
-    except InterruptedError:
-        run_outcome = "paused"
-        add_log("Extraction stopped safely by user. Saving & revealing Excel...")
+            open_path_os(output_filepath)
+            try:
+                browser.close()
+            except Exception:
+                pass
+    except _S2StallWatchdogStop as st_err:
+        run_outcome = "stalled"
+        error_trace = str(st_err)
+        add_log(f"⏱️ {error_trace}")
+        with state_lock:
+            state["status_mode"] = "stalled"
+            state["status_alert"] = f"Stalled >2m (Auto-Stopped) — saved {saved_in_session} enriched rows."
+        play_alert_bell("Glass")
         if output_filepath and df is not None:
             try:
+                with state_lock:
+                    state["latest_df"] = df.copy()
+                    state["latest_output_file"] = output_filepath
                 save_enriched_excel(df, output_filepath)
-                subprocess.Popen(["open", output_filepath])
+                open_path_os(output_filepath)
+                add_log(f"[System] Saved & opened partial Excel: {output_filename}")
+            except Exception:
+                pass
+    except _S2SkipLimitStop as sk_err:
+        run_outcome = "skip_limit"
+        error_trace = str(sk_err)
+        add_log(f"🔔 {error_trace}")
+        with state_lock:
+            state["status_mode"] = "skip_limit"
+            state["status_alert"] = f"Auto-Stopped (30 consecutive skips) — saved {saved_in_session} enriched rows."
+        if output_filepath and df is not None:
+            try:
+                with state_lock:
+                    state["latest_df"] = df.copy()
+                    state["latest_output_file"] = output_filepath
+                save_enriched_excel(df, output_filepath)
+                open_path_os(output_filepath)
+                add_log(f"[System] Saved & opened partial Excel: {output_filename}")
+            except Exception:
+                pass
+    except InterruptedError:
+        if stall_triggered_event.is_set():
+            run_outcome = "stalled"
+            error_trace = (
+                f"S2 stalled for >2 minutes (120s) without progress. "
+                f"Auto-stopped & saved partial Excel ({output_filename}) with {saved_in_session} enriched rows."
+            )
+            add_log(f"⏱️ {error_trace}")
+            with state_lock:
+                state["status_mode"] = "stalled"
+                state["status_alert"] = f"Stalled >2m (Auto-Stopped) — saved {saved_in_session} enriched rows."
+            play_alert_bell("Glass")
+        else:
+            run_outcome = "paused"
+            add_log("Extraction stopped safely by user. Saving & revealing Excel...")
+        if output_filepath and df is not None:
+            try:
+                with state_lock:
+                    state["latest_df"] = df.copy()
+                    state["latest_output_file"] = output_filepath
+                save_enriched_excel(df, output_filepath)
+                open_path_os(output_filepath)
             except Exception:
                 pass
     except Exception as e:
         run_outcome = "error"
         error_trace = traceback.format_exc()
         add_log(f"FAILED with error: {e}")
+        with state_lock:
+            state["status_mode"] = "error"
+            state["status_alert"] = f"Stopped with error — saved {saved_in_session} enriched rows."
         if output_filepath and df is not None:
             try:
                 save_enriched_excel(df, output_filepath)
-                subprocess.Popen(["open", output_filepath])
+                open_path_os(output_filepath)
             except Exception:
                 pass
     finally:
+        watchdog_stop_event.set()
         if caffeinate_proc:
             try:
                 caffeinate_proc.terminate()
             except Exception:
                 pass
         with state_lock:
-            if state["stop_requested"] and run_outcome != "error":
+            if state["stop_requested"] and run_outcome not in ("error", "stalled", "skip_limit"):
                 run_outcome = "paused"
             state["is_running"] = False
             state["is_paused"] = False
@@ -1651,7 +1824,11 @@ def extraction_worker(filepath):
             state["current_output_file"] = None
             state["current_df"] = None
         rem_ids = flush_pending_recent_ids()
-        if run_outcome == "paused":
+        if run_outcome == "stalled":
+            emit_telemetry("stalled", "Stalled", file_label, current=current_done, total=total_rows, saved=saved_in_session, current_item=last_nric, error_trace=error_trace, send_telegram=True, session_code=session_code, recent_ids=rem_ids)
+        elif run_outcome == "skip_limit":
+            emit_telemetry("skip_limit", "Stopped", file_label, current=current_done, total=total_rows, saved=saved_in_session, current_item=last_nric, error_trace=error_trace, send_telegram=True, session_code=session_code, recent_ids=rem_ids)
+        elif run_outcome == "paused":
             emit_telemetry("stopped", "Stopped", file_label, current=current_done, total=total_rows, saved=saved_in_session, current_item=last_nric, send_telegram=True, session_code=session_code, recent_ids=rem_ids)
         elif run_outcome == "error":
             emit_telemetry("error", "Error", file_label, current=current_done, total=total_rows, saved=saved_in_session, current_item=last_nric, error_trace=error_trace, send_telegram=True, session_code=session_code, recent_ids=rem_ids)
@@ -1664,6 +1841,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>E-Trust Enricher S2</title>
+<link rel="icon" href="/logo.png">
 <style>
   :root {
     --bg: #060b14;
@@ -2123,6 +2301,10 @@ HTML_PAGE = """<!DOCTYPE html>
 
   .status-pill.state-completed { color: #34d399; border-color: rgba(16, 185, 129, 0.45); background: rgba(16, 185, 129, 0.14); }
   .status-pill.state-completed .live-dot { background: #10b981; color: #10b981; box-shadow: 0 0 10px rgba(16, 185, 129, 0.75); }
+  .status-pill.state-stalled { color: #fdba74; border-color: rgba(249, 115, 22, 0.5); background: rgba(249, 115, 22, 0.16); }
+  .status-pill.state-stalled .live-dot { background: #f97316; color: #f97316; box-shadow: 0 0 10px rgba(249, 115, 22, 0.8); }
+  .status-pill.state-error { color: #fda4af; border-color: rgba(244, 63, 94, 0.5); background: rgba(244, 63, 94, 0.16); }
+  .status-pill.state-error .live-dot { background: #f43f5e; color: #f43f5e; box-shadow: 0 0 10px rgba(244, 63, 94, 0.8); }
 
   /* Telemetry & Animated Shimmer Bar */
   .metrics-row { display: grid; grid-template-columns: 1fr 1fr 1.2fr; gap: 8px; margin-bottom: 10px; }
@@ -2751,6 +2933,15 @@ function updateLiveStatusPill(data) {
   } else if (data.is_running) {
     mode = 'running';
     text = 'Enriching';
+  } else if (data.status_mode === 'stalled') {
+    mode = 'stalled';
+    text = 'Stalled (Stopped)';
+  } else if (data.status_mode === 'skip_limit') {
+    mode = 'error';
+    text = 'Stopped (30 Skips)';
+  } else if (data.status_mode === 'error') {
+    mode = 'error';
+    text = 'Error';
   } else if (p.total > 0 && p.current >= p.total) {
     mode = 'completed';
     text = 'Completed';
@@ -2765,14 +2956,18 @@ function updateLiveStatusPill(data) {
 
   if (lastStatusKey === 'running' && mode === 'completed') {
     showToast('Enrichment completed! Formatted Excel saved.', 'success', 4000);
+  } else if (lastStatusKey === 'running' && mode === 'stalled') {
+    showToast(data.status_alert || 'S2 stalled >2 min — auto-stopped & saved partial Excel.', 'warn', 5500);
+  } else if (lastStatusKey === 'running' && mode === 'error') {
+    showToast(data.status_alert || 'S2 stopped automatically — partial Excel saved.', 'error', 5500);
   }
   lastStatusKey = mode;
 }
 
 function classifyLog(line) {
   if (line.includes('Saved Row') || line.includes('Session finished')) return 'ok';
-  if (line.includes('FAILED')) return 'err';
-  if (line.includes('⚠️') || line.includes('Stopped') || line.includes('New Customer')) return 'warn';
+  if (line.includes('FAILED') || line.includes('🛑')) return 'err';
+  if (line.includes('⚠️') || line.includes('⏱️') || line.includes('🔔') || line.includes('Stopped') || line.includes('New Customer')) return 'warn';
   if (line.includes('[System]')) return 'sys';
   return '';
 }
@@ -2986,9 +3181,9 @@ async function fetchStatus() {
     animateCounter('total', 'mTotal', p.total || 0);
     animateCounter('pct', ['mPct', 'mPctRight'], p.percent || 0);
     document.getElementById('etaText').textContent = p.eta === 'Waiting to start...' ? '--' : (p.eta || '--');
-    document.getElementById('progressText').textContent = p.total > 0
-      ? `${p.current} of ${p.total} rows processed`
-      : 'Ready to enrich';
+    document.getElementById('progressText').textContent = (!data.is_running && data.status_alert)
+      ? data.status_alert
+      : (p.total > 0 ? `${p.current} of ${p.total} rows processed` : 'Ready to enrich');
     const frac = Math.max(0, Math.min(1, (Number(p.percent) || 0) / 100));
     document.getElementById('progressBar').style.transform = `scaleX(${frac})`;
 
@@ -3180,6 +3375,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "is_running": state["is_running"],
                 "is_paused": state["is_paused"],
                 "stop_requested": state["stop_requested"],
+                "status_mode": state.get("status_mode", ""),
+                "status_alert": state.get("status_alert", ""),
                 "logs": list(state["logs"]),
                 "progress": state["progress"],
                 "license": verify_license(),
@@ -3298,13 +3495,13 @@ class RequestHandler(BaseHTTPRequestHandler):
                 if state["current_output_file"] and state["current_df"] is not None:
                     try:
                         save_enriched_excel(state["current_df"], state["current_output_file"])
-                        subprocess.Popen(["open", state["current_output_file"]])
+                        open_path_os(state["current_output_file"])
                         add_log(f"Stopped & opened: {os.path.basename(state['current_output_file'])}")
                     except Exception:
                         pass
             self._send_json({"ok": True})
         elif parsed.path == "/api/open_folder":
-            subprocess.Popen(["open", EXCEL_DIR])
+            open_path_os(EXCEL_DIR)
             self._send_json({"ok": True})
         elif parsed.path == "/api/apply_update":
             length = int(self.headers.get("Content-Length", 0))

@@ -1,16 +1,16 @@
 {
-  "version": "1.0.0",
+  "version": "1.0.1",
   "s1": {
-    "version": "1.0.0",
+    "version": "1.0.1",
     "url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s1_extractor.py"
   },
   "s2": {
-    "version": "1.0.0",
+    "version": "1.0.1",
     "url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s2_enricher.py"
   },
-  "s1_version": "1.0.0",
+  "s1_version": "1.0.1",
   "s1_url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s1_extractor.py",
-  "s2_version": "1.0.0",
+  "s2_version": "1.0.1",
   "s2_url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s2_enricher.py",
-  "notes": "E-Trust Automation Suite v1.0.0 \u2014 Phase 4 release with Remote Cloud Fleet Sync, Live Expiry UX, and 1-Click Auto-Updater."
+  "notes": "Duplicate fixes"
 }
