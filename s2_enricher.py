@@ -26,6 +26,24 @@ from datetime import datetime, timezone
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 
+# Force Playwright browsers into a writable user cache directory BEFORE importing playwright
+# so frozen PyInstaller .app/.exe builds (and macOS AppTranslocation) never default to
+# PLAYWRIGHT_BROWSERS_PATH="0" (read-only .app/Contents/Resources/playwright/driver/package/.local-browsers).
+if sys.platform == "darwin":
+    PLAYWRIGHT_BROWSERS_DIR = os.path.expanduser("~/Library/Caches/ms-playwright")
+elif sys.platform.startswith("win"):
+    PLAYWRIGHT_BROWSERS_DIR = os.path.join(
+        os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
+        "ms-playwright",
+    )
+else:
+    PLAYWRIGHT_BROWSERS_DIR = os.path.expanduser("~/.cache/ms-playwright")
+os.environ["PLAYWRIGHT_BROWSERS_PATH"] = PLAYWRIGHT_BROWSERS_DIR
+try:
+    os.makedirs(PLAYWRIGHT_BROWSERS_DIR, exist_ok=True)
+except Exception:
+    pass
+
 import pandas as pd
 from playwright.sync_api import sync_playwright
 
@@ -182,19 +200,42 @@ def _parse_semver(ver_str):
         parts.append(0)
     return tuple(parts[:3])
 
-def _is_playwright_chromium_installed():
-    """Fast check (<5ms) whether Playwright Chromium is already installed on this Mac or Windows laptop."""
-    roots = []
-    env_p = (os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or "").strip()
-    if env_p and env_p != "0":
-        roots.append(env_p)
+_chromium_install_exec_lock = threading.Lock()
+
+def _has_system_chrome():
+    """Fast check whether Google Chrome is already installed on this Mac or Windows laptop."""
     if sys.platform == "darwin":
-        roots.append(os.path.expanduser("~/Library/Caches/ms-playwright"))
+        cands = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            os.path.expanduser("~/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        ]
     elif sys.platform.startswith("win"):
-        lad = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
-        roots.append(os.path.join(lad, "ms-playwright"))
+        cands = []
+        for env_k in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            base = os.environ.get(env_k, "")
+            if base:
+                cands.append(os.path.join(base, "Google", "Chrome", "Application", "chrome.exe"))
     else:
-        roots.append(os.path.expanduser("~/.cache/ms-playwright"))
+        cands = ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable"]
+    return any(os.path.isfile(c) for c in cands)
+
+def _has_system_edge():
+    """Fast check whether Microsoft Edge is installed on Windows."""
+    if not sys.platform.startswith("win"):
+        return False
+    cands = []
+    for env_k in ("PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA"):
+        base = os.environ.get(env_k, "")
+        if base:
+            cands.append(os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe"))
+    return any(os.path.isfile(c) for c in cands)
+
+def _is_playwright_chromium_installed():
+    """Fast check (<5ms) whether Playwright Chromium is already installed in writable user cache."""
+    roots = [PLAYWRIGHT_BROWSERS_DIR]
+    env_p = (os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or "").strip()
+    if env_p and env_p != "0" and env_p not in roots:
+        roots.insert(0, env_p)
     for r in roots:
         if not r or not os.path.isdir(r):
             continue
@@ -224,6 +265,12 @@ def _install_playwright_chromium_worker():
     with chromium_setup_lock:
         if chromium_setup_state["installing"]:
             return
+        if _has_system_chrome():
+            chromium_setup_state.update({"ready": True, "installing": False, "percent": 100, "message": "Browser ready (Google Chrome)", "error": ""})
+            return
+        if _has_system_edge():
+            chromium_setup_state.update({"ready": True, "installing": False, "percent": 100, "message": "Browser ready (Microsoft Edge)", "error": ""})
+            return
         if _is_playwright_chromium_installed():
             chromium_setup_state.update({"ready": True, "installing": False, "percent": 100, "message": "Browser engine ready", "error": ""})
             return
@@ -235,36 +282,40 @@ def _install_playwright_chromium_worker():
             "error": "",
         })
     try:
-        from playwright._impl._driver import compute_driver_executable, get_driver_env
-        driver_exec, driver_cli = compute_driver_executable()
-        cmd = [str(driver_exec), str(driver_cli), "install", "chromium"]
-        env = get_driver_env()
-        kw = {
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.STDOUT,
-            "text": True,
-            "bufsize": 1,
-            "env": env,
-        }
-        if sys.platform.startswith("win"):
-            kw["creationflags"] = 0x08000000
-        proc = subprocess.Popen(cmd, **kw)
-        last_line = ""
-        if proc.stdout:
-            for raw_ln in proc.stdout:
-                ln = (raw_ln or "").strip()
-                if not ln:
-                    continue
-                last_line = ln
-                m_pct = re.search(r"(\d{1,3})%", ln)
-                with chromium_setup_lock:
-                    if m_pct:
-                        p_val = max(5, min(99, int(m_pct.group(1))))
-                        chromium_setup_state["percent"] = p_val
-                        chromium_setup_state["message"] = f"First-time setup: Downloading browser engine ({p_val}%)..."
-                    elif "downloading" in ln.lower():
-                        chromium_setup_state["message"] = "First-time setup: Downloading Chromium browser engine..."
-        rc = proc.wait()
+        with _chromium_install_exec_lock:
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = PLAYWRIGHT_BROWSERS_DIR
+            os.makedirs(PLAYWRIGHT_BROWSERS_DIR, exist_ok=True)
+            from playwright._impl._driver import compute_driver_executable, get_driver_env
+            driver_exec, driver_cli = compute_driver_executable()
+            cmd = [str(driver_exec), str(driver_cli), "install", "chromium"]
+            env = get_driver_env()
+            env["PLAYWRIGHT_BROWSERS_PATH"] = PLAYWRIGHT_BROWSERS_DIR
+            kw = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "bufsize": 1,
+                "env": env,
+            }
+            if sys.platform.startswith("win"):
+                kw["creationflags"] = 0x08000000
+            proc = subprocess.Popen(cmd, **kw)
+            last_line = ""
+            if proc.stdout:
+                for raw_ln in proc.stdout:
+                    ln = (raw_ln or "").strip()
+                    if not ln:
+                        continue
+                    last_line = ln
+                    m_pct = re.search(r"(\d{1,3})%", ln)
+                    with chromium_setup_lock:
+                        if m_pct:
+                            p_val = max(5, min(99, int(m_pct.group(1))))
+                            chromium_setup_state["percent"] = p_val
+                            chromium_setup_state["message"] = f"First-time setup: Downloading browser engine ({p_val}%)..."
+                        elif "downloading" in ln.lower():
+                            chromium_setup_state["message"] = "First-time setup: Downloading Chromium browser engine..."
+            rc = proc.wait()
         if rc == 0 or _is_playwright_chromium_installed():
             with chromium_setup_lock:
                 chromium_setup_state.update({"ready": True, "installing": False, "percent": 100, "message": "Browser engine ready!", "error": ""})
@@ -278,11 +329,134 @@ def _install_playwright_chromium_worker():
             chromium_setup_state.update({"ready": False, "installing": False, "percent": 0, "message": "Browser setup needs retry", "error": str(e)[:220]})
 
 def _ensure_playwright_chromium_async():
+    if _has_system_chrome():
+        with chromium_setup_lock:
+            chromium_setup_state.update({"ready": True, "installing": False, "percent": 100, "message": "Browser ready (Google Chrome)", "error": ""})
+        return
+    if _has_system_edge():
+        with chromium_setup_lock:
+            chromium_setup_state.update({"ready": True, "installing": False, "percent": 100, "message": "Browser ready (Microsoft Edge)", "error": ""})
+        return
     if _is_playwright_chromium_installed():
         with chromium_setup_lock:
             chromium_setup_state.update({"ready": True, "installing": False, "percent": 100, "message": "Browser engine ready", "error": ""})
         return
     threading.Thread(target=_install_playwright_chromium_worker, daemon=True).start()
+
+def _launch_browser_with_fallback(p, headless=False, slow_mo=50, args=None):
+    """Launch browser in priority order:
+    1. Already-installed Google Chrome (channel='chrome')
+    2. Windows Microsoft Edge (channel='msedge')
+    3. Playwright Chromium in PLAYWRIGHT_BROWSERS_DIR (auto-download via bundled driver if missing)
+    """
+    os.environ["PLAYWRIGHT_BROWSERS_PATH"] = PLAYWRIGHT_BROWSERS_DIR
+    try:
+        os.makedirs(PLAYWRIGHT_BROWSERS_DIR, exist_ok=True)
+    except Exception:
+        pass
+    launch_args = list(args or [])
+    errors = []
+
+    # 1. First choice: Existing Google Chrome on Mac/Windows
+    try:
+        browser = p.chromium.launch(
+            channel="chrome",
+            headless=headless,
+            slow_mo=slow_mo,
+            args=launch_args,
+        )
+        add_log("🌐 Launched browser using installed Google Chrome.")
+        return browser
+    except Exception as e_chrome:
+        errors.append(f"chrome: {e_chrome}")
+        if sys.platform == "darwin":
+            user_chrome = os.path.expanduser("~/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+            if os.path.isfile(user_chrome):
+                try:
+                    browser = p.chromium.launch(
+                        executable_path=user_chrome,
+                        headless=headless,
+                        slow_mo=slow_mo,
+                        args=launch_args,
+                    )
+                    add_log("🌐 Launched browser using installed Google Chrome (~/Applications).")
+                    return browser
+                except Exception as e_uc:
+                    errors.append(f"user_chrome: {e_uc}")
+
+    # 2. Second choice (Windows only): Installed Microsoft Edge
+    if sys.platform.startswith("win"):
+        try:
+            browser = p.chromium.launch(
+                channel="msedge",
+                headless=headless,
+                slow_mo=slow_mo,
+                args=launch_args,
+            )
+            add_log("🌐 Launched browser using installed Microsoft Edge.")
+            return browser
+        except Exception as e_edge:
+            errors.append(f"msedge: {e_edge}")
+
+    # 3. Third choice: Playwright Chromium in writable PLAYWRIGHT_BROWSERS_DIR
+    try:
+        browser = p.chromium.launch(
+            headless=headless,
+            slow_mo=slow_mo,
+            args=launch_args,
+        )
+        add_log("🌐 Launched browser using Playwright Chromium.")
+        return browser
+    except Exception as e_pw:
+        errors.append(f"chromium: {e_pw}")
+
+    # Auto-install Chromium via Playwright's bundled driver into writable PLAYWRIGHT_BROWSERS_DIR
+    add_log("⏳ First-time browser setup: downloading Chromium (~1 min)...")
+    with chromium_setup_lock:
+        chromium_setup_state.update({
+            "ready": False,
+            "installing": True,
+            "percent": 15,
+            "message": "⏳ First-time browser setup: downloading Chromium (~1 min)...",
+            "error": "",
+        })
+    try:
+        with _chromium_install_exec_lock:
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = PLAYWRIGHT_BROWSERS_DIR
+            os.makedirs(PLAYWRIGHT_BROWSERS_DIR, exist_ok=True)
+            from playwright._impl._driver import compute_driver_executable, get_driver_env
+            driver_exec, driver_cli = compute_driver_executable()
+            drv_env = get_driver_env()
+            drv_env["PLAYWRIGHT_BROWSERS_PATH"] = PLAYWRIGHT_BROWSERS_DIR
+            kw = {"env": drv_env, "check": True}
+            if sys.platform.startswith("win"):
+                kw["creationflags"] = 0x08000000
+            subprocess.run([str(driver_exec), str(driver_cli), "install", "chromium"], **kw)
+        with chromium_setup_lock:
+            chromium_setup_state.update({
+                "ready": True,
+                "installing": False,
+                "percent": 100,
+                "message": "Browser engine ready!",
+                "error": "",
+            })
+        add_log("✅ First-time Chromium setup complete! Launching browser...")
+    except Exception as e_inst:
+        with chromium_setup_lock:
+            chromium_setup_state.update({
+                "ready": False,
+                "installing": False,
+                "percent": 0,
+                "message": "Browser setup needs retry",
+                "error": str(e_inst)[:220],
+            })
+        raise RuntimeError(f"Browser auto-setup failed ({e_inst}). Prior launch errors: {'; '.join(errors)}")
+
+    return p.chromium.launch(
+        headless=headless,
+        slow_mo=slow_mo,
+        args=launch_args,
+    )
 
 def check_for_update():
     info = _load_version_info()
@@ -422,15 +596,19 @@ def _apply_frozen_binary_update(dl_url, target_ver, info):
         cur_app = os.path.dirname(cur_app)
     if not cur_app.endswith(".app"):
         return {"ok": False, "error": "Could not locate active .app bundle path."}
+    # If launched from read-only macOS AppTranslocation, install updated .app cleanly into Desktop
+    target_app = cur_app
+    if "/AppTranslocation/" in cur_app or not os.access(os.path.dirname(cur_app), os.W_OK):
+        target_app = os.path.expanduser("~/Desktop/ETrust_S2_Enricher.app")
     sh_path = os.path.join(tmp_dir, "apply_s2_update.sh")
     with open(sh_path, "w", encoding="utf-8") as sf:
         sf.write(
             "#!/bin/bash\n"
             "sleep 1.5\n"
-            f'rm -rf "{cur_app}"\n'
-            f'mv "{new_app}" "{cur_app}"\n'
-            f'xattr -cr "{cur_app}" 2>/dev/null || true\n'
-            f'open "{cur_app}"\n'
+            f'rm -rf "{target_app}"\n'
+            f'mv "{new_app}" "{target_app}"\n'
+            f'xattr -cr "{target_app}" 2>/dev/null || true\n'
+            f'open "{target_app}"\n'
             f'rm -rf "{tmp_dir}"\n'
         )
     os.chmod(sh_path, 0o755)
@@ -2526,7 +2704,8 @@ def extraction_worker(filepath=None, queued_df=None, queue_label="", source_file
                 "--disable-blink-features=AutomationControlled"
             ]
             _ctx_kwargs = {"no_viewport": True}
-            browser = p.chromium.launch(
+            browser = _launch_browser_with_fallback(
+                p,
                 headless=_launch_headless,
                 slow_mo=50,
                 args=_launch_args,

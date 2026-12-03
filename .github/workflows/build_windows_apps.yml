@@ -9,9 +9,11 @@ on:
       - 's2_enricher.py'
       - 'assets/**'
       - '.github/workflows/build_windows_apps.yml'
-    tags:
-      - 'v*'
   workflow_dispatch:
+
+concurrency:
+  group: build-windows-apps-${{ github.ref_name }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -50,6 +52,9 @@ jobs:
               assert 'MASTER_OWNER_ID = ""' in src, f'MASTER_OWNER_ID not stripped in {fn}'
               for tok in forbidden:
                   assert tok not in src, f'Forbidden token {tok} in {fn}'
+              assert 'PLAYWRIGHT_BROWSERS_PATH' in src, f'Missing PLAYWRIGHT_BROWSERS_PATH in {fn}'
+              assert 'channel="chrome"' in src, f'Missing channel="chrome" in {fn}'
+              assert 'channel="msedge"' in src, f'Missing channel="msedge" in {fn}'
               compile(src, fn, 'exec')
           if os.path.isfile('assets/telemetry_config.json'):
               tc = json.load(open('assets/telemetry_config.json', encoding='utf-8'))
@@ -114,7 +119,23 @@ jobs:
                           if os.path.exists(junk):
                               os.remove(junk)
                       stub = os.path.join(wdir, f'launch_{app_code.lower()}.py')
-                      open(stub, 'w', encoding='utf-8').write(f'import {core_mod}\nif __name__ == "__main__":\n    {core_mod}.run_app()\n')
+                      open(stub, 'w', encoding='utf-8').write(
+                          'import os, sys\n'
+                          "if sys.platform.startswith('win'):\n"
+                          "    _pw_dir = os.path.join(os.environ.get('LOCALAPPDATA', os.path.expanduser('~')), 'ms-playwright')\n"
+                          "elif sys.platform == 'darwin':\n"
+                          "    _pw_dir = os.path.expanduser('~/Library/Caches/ms-playwright')\n"
+                          'else:\n'
+                          "    _pw_dir = os.path.expanduser('~/.cache/ms-playwright')\n"
+                          "os.environ['PLAYWRIGHT_BROWSERS_PATH'] = _pw_dir\n"
+                          'try:\n'
+                          '    os.makedirs(_pw_dir, exist_ok=True)\n'
+                          'except Exception:\n'
+                          '    pass\n'
+                          f'import {core_mod}\n'
+                          'if __name__ == "__main__":\n'
+                          f'    {core_mod}.run_app()\n'
+                      )
                       entry_script = stub
                       extra_hidden.append(core_mod)
                       print(f'[OK] Compiled {core_mod} to native .pyd with Cython')
@@ -173,10 +194,10 @@ jobs:
                   f'   - Double-click the .exe icon to open the app directly.\r\n'
                   f'   - If Windows Defender SmartScreen appears on first launch:\r\n'
                   f'     click "More info" -> click "Run anyway".\r\n\r\n'
-                  f'3. AUTOMATIC FIRST-TIME BROWSER SETUP (ZERO TERMINAL!)\r\n'
-                  f'   - On your very first launch, the app automatically downloads its built-in\r\n'
-                  f'     Chromium browser engine with a live progress bar.\r\n'
-                  f'   - Wait ~1 minute until ready — no Python or Command Prompt needed.\r\n\r\n'
+                  f'3. INSTANT BROWSER LAUNCH (ZERO TERMINAL!)\r\n'
+                  f'   - Uses your already-installed Google Chrome (or Microsoft Edge) immediately!\r\n'
+                  f'   - If neither is installed, the app automatically downloads Chromium into\r\n'
+                  f'     %LOCALAPPDATA%\\ms-playwright (~1 min) — no Python or CMD needed.\r\n\r\n'
                   f'4. ACTIVATE YOUR HARDWARE-LOCKED LICENSE KEY\r\n'
                   f'   - Copy your 8-character Device ID from the lock screen and send it to Admin.\r\n'
                   f'   - Paste your ET-S1-... / ET-S2-... key to unlock this laptop.\r\n\r\n'
@@ -209,10 +230,9 @@ jobs:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: E-Trust Automation Suite ${{ steps.meta.outputs.tag }}
           body: |
-            Compiled standalone Windows `.exe` packages (zero `.py` source files, Hardware ID + S3 license locked, automatic first-launch Chromium setup):
-            - `ETrust_S1_Only_Win_App.zip` (`ETrust_S1_Extractor.exe`)
-            - `ETrust_S2_Only_Win_App.zip` (`ETrust_S2_Enricher.exe`)
-            - `ETrust_S1_S2_Full_Win_App.zip` (`ETrust_S1_Extractor.exe` + `ETrust_S2_Enricher.exe`)
+            Compiled standalone macOS `.app` and Windows `.exe` packages (zero `.py` source files, Hardware ID + S3 license locked, instant Google Chrome / Edge launch with automatic Playwright Chromium fallback):
+            - **macOS:** `ETrust_S1_Only_Mac_App.zip`, `ETrust_S2_Only_Mac_App.zip`, `ETrust_S1_S2_Full_Mac_App.zip`
+            - **Windows:** `ETrust_S1_Only_Win_App.zip`, `ETrust_S2_Only_Win_App.zip`, `ETrust_S1_S2_Full_Win_App.zip`
           files: |
             release_out/ETrust_S1_Only_Win_App.zip
             release_out/ETrust_S2_Only_Win_App.zip
