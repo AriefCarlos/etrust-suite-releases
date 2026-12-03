@@ -1,9 +1,14 @@
 {
   "enabled": true,
   "telegram_enabled": false,
-  "bot_username": "",
+  "bot_username": "@etrust_suite_monitor_bot",
   "bot_token": "",
   "chat_id": "",
+  "relay_secret": "",
   "local_fleet_url": "http://127.0.0.1:8777/api/telemetry",
-  "cloud_webhook_url": "https://script.google.com/macros/s/AKfycbywga2nb4MPcvzzYh10_8til5EBw0tp2N2MmCYcFpAfOxPsUquNGCafSOo9c7pbn0LL/exec"
+  "cloud_webhook_url": "https://script.google.com/macros/s/AKfycbywga2nb4MPcvzzYh10_8til5EBw0tp2N2MmCYcFpAfOxPsUquNGCafSOo9c7pbn0LL/exec",
+  "device_names": {
+    "560C9A60": "ABC RED LAPTOP",
+    "62158250": "ALEP"
+  }
 }

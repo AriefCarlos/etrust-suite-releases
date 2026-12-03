@@ -63,18 +63,55 @@ def _resource_path(filename):
             return cand
     return os.path.join(BASE_DIR, filename)
 
+DEFAULT_RELAY_SECRET = "ETRUST_RELAY_2026_SHARED_KEY"
+
 def _seed_frozen_defaults():
     os.makedirs(BASE_DIR, exist_ok=True)
     os.makedirs(EXCEL_DIR, exist_ok=True)
     if not _IS_FROZEN:
         return
-    # Never overwrite license.txt or Excel_Files; only seed telemetry_config.json if absent
-    # and sync bundled version.json when bundled version is newer.
+    # Never overwrite license.txt or Excel_Files; seed/merge bundled telemetry_config.json
+    # so teammate upgrades automatically inherit live Cloud Relay + Telegram config.
     b_tel = os.path.join(BUNDLE_DIR, "telemetry_config.json")
     u_tel = os.path.join(BASE_DIR, "telemetry_config.json")
-    if os.path.isfile(b_tel) and not os.path.isfile(u_tel):
+    if os.path.isfile(b_tel):
         try:
-            shutil.copy2(b_tel, u_tel)
+            with open(b_tel, "r", encoding="utf-8") as bf:
+                b_cfg = json.load(bf)
+            if not isinstance(b_cfg, dict):
+                b_cfg = {}
+            if not os.path.isfile(u_tel):
+                shutil.copy2(b_tel, u_tel)
+            else:
+                with open(u_tel, "r", encoding="utf-8") as uf:
+                    u_cfg = json.load(uf)
+                if not isinstance(u_cfg, dict):
+                    u_cfg = {}
+                merged = dict(u_cfg)
+                changed = False
+                for k in ("cloud_webhook_url", "relay_secret", "bot_token", "chat_id", "bot_username", "local_fleet_url"):
+                    bv = b_cfg.get(k)
+                    uv = merged.get(k)
+                    if bv and (not uv or (k in ("cloud_webhook_url", "relay_secret", "bot_token", "chat_id") and uv != bv)):
+                        merged[k] = bv
+                        changed = True
+                if isinstance(b_cfg.get("device_names"), dict) and b_cfg["device_names"]:
+                    dn = dict(merged.get("device_names") or {})
+                    for dk, dv in b_cfg["device_names"].items():
+                        if dk and dv and dn.get(dk) != dv:
+                            dn[dk] = dv
+                            changed = True
+                    merged["device_names"] = dn
+                if b_cfg.get("bot_token") and b_cfg.get("chat_id") and not merged.get("telegram_enabled"):
+                    merged["telegram_enabled"] = True
+                    changed = True
+                if "enabled" not in merged:
+                    merged["enabled"] = True
+                    changed = True
+                if changed:
+                    with open(u_tel, "w", encoding="utf-8") as uf:
+                        json.dump(merged, uf, indent=2, ensure_ascii=False)
+                        uf.write("\n")
         except Exception:
             pass
     b_ver = os.path.join(BUNDLE_DIR, "version.json")
@@ -208,18 +245,42 @@ def add_log(msg):
 def _load_telemetry_config():
     candidates = [
         os.path.join(BASE_DIR, "telemetry_config.json"),
+        os.path.join(BUNDLE_DIR, "telemetry_config.json"),
         os.path.expanduser("~/Desktop/ETrust_Admin_Key_Gen/telemetry_config.json"),
     ]
-    for path in candidates:
+    merged = {
+        "enabled": True,
+        "telegram_enabled": False,
+        "local_fleet_url": "http://127.0.0.1:8777/api/telemetry",
+        "cloud_webhook_url": "",
+        "relay_secret": DEFAULT_RELAY_SECRET,
+        "bot_token": "",
+        "chat_id": "",
+        "device_names": {},
+    }
+    found = False
+    for path in reversed(candidates):
         if os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     cfg = json.load(f)
                 if isinstance(cfg, dict):
-                    return cfg
+                    found = True
+                    for k, v in cfg.items():
+                        if k == "device_names" and isinstance(v, dict):
+                            merged["device_names"].update(v)
+                        elif v not in (None, ""):
+                            merged[k] = v
+                        elif k in ("enabled", "telegram_enabled") and k in cfg:
+                            if not merged.get(k):
+                                merged[k] = bool(v)
             except Exception:
                 pass
-    return {"enabled": True, "telegram_enabled": False, "local_fleet_url": "http://127.0.0.1:8777/api/telemetry", "cloud_webhook_url": ""}
+    if merged.get("bot_token") and merged.get("chat_id") and not found:
+        merged["telegram_enabled"] = True
+    if not merged.get("relay_secret"):
+        merged["relay_secret"] = DEFAULT_RELAY_SECRET
+    return merged
 
 def _load_version_info():
     info = {"version": "1.0.0", "update_manifest_url": ""}
@@ -732,38 +793,136 @@ def apply_engine_update(download_url="", new_version=""):
     except Exception as e:
         return {"ok": False, "error": f"Failed to apply update: {e}"}
 
+_telemetry_err_ts = {}
+_client_dup_notified = {}
+_http_opener = urllib.request.build_opener(urllib.request.HTTPRedirectHandler())
+
+def _log_telemetry_error(label, err):
+    now = time.time()
+    prev = _telemetry_err_ts.get(label, 0.0)
+    if (now - prev) >= 20.0:
+        _telemetry_err_ts[label] = now
+        try:
+            add_log(f"⚠️ [Telemetry:{label}] {str(err)[:180]}")
+        except Exception:
+            print(f"[Telemetry:{label}] {err}", flush=True)
+
+def _save_cached_teammate_name(dev_id, name):
+    nm = str(name or "").strip()
+    if not nm or nm.lower() in ("unregistered", "unregistered laptop", "unknown", "agent"):
+        return
+    prof_path = os.path.join(BASE_DIR, "teammate_profile.json")
+    try:
+        data = {}
+        if os.path.isfile(prof_path):
+            with open(prof_path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                data = raw
+        if data.get(dev_id.upper()) != nm:
+            data[dev_id.upper()] = nm
+            with open(prof_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+    except Exception:
+        pass
+
 def _resolve_teammate_name(dev_id):
+    did = str(dev_id or "").strip().upper()
+    if not did:
+        return ""
+    # 1. Local S3 registry (on owner MacBook)
     reg_path = os.path.expanduser("~/Desktop/ETrust_Admin_Key_Gen/device_names.json")
     if os.path.exists(reg_path):
         try:
             with open(reg_path, "r", encoding="utf-8") as f:
                 reg = json.load(f)
-            if isinstance(reg, dict):
-                return str(reg.get((dev_id or "").upper(), "") or "").strip()
+            if isinstance(reg, dict) and reg.get(did):
+                return str(reg[did]).strip()
         except Exception:
             pass
+    # 2. Local cached profile resolved from S3 / Cloud Relay
+    prof_path = os.path.join(BASE_DIR, "teammate_profile.json")
+    if os.path.exists(prof_path):
+        try:
+            with open(prof_path, "r", encoding="utf-8") as f:
+                prof = json.load(f)
+            if isinstance(prof, dict) and prof.get(did):
+                return str(prof[did]).strip()
+        except Exception:
+            pass
+    # 3. Embedded device_names map in telemetry_config.json (seeded by S3 packager)
+    try:
+        cfg = _load_telemetry_config()
+        dn = cfg.get("device_names")
+        if isinstance(dn, dict) and dn.get(did):
+            return str(dn[did]).strip()
+        if cfg.get("teammate_name"):
+            return str(cfg["teammate_name"]).strip()
+    except Exception:
+        pass
     return ""
 
-def _post_json_safe(url, payload, timeout=4.0):
-    try:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="ignore")
-            try:
-                return json.loads(raw) if raw else {}
-            except Exception:
-                return {}
-    except Exception:
-        return None
+def _post_json_safe(url, payload, timeout=15.0, log_errors=False, label="", retries=0):
+    last_err = None
+    for attempt in range(max(1, int(retries) + 1)):
+        try:
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=data,
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/plain, */*",
+                    "User-Agent": "ETrust-S1-Telemetry/1.3.2",
+                },
+                method="POST",
+            )
+            with _http_opener.open(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="ignore")
+                try:
+                    return json.loads(raw) if raw else {}
+                except Exception:
+                    return {"ok": True, "raw": raw[:300]}
+        except urllib.error.HTTPError as he:
+            # Handle explicit 301/302/303/307/308 redirect from Google Apps Script if opener didn't follow
+            if he.code in (301, 302, 303, 307, 308):
+                loc = he.headers.get("Location")
+                if loc:
+                    try:
+                        req2 = urllib.request.Request(loc, headers={"User-Agent": "ETrust-S1-Telemetry/1.3.2"}, method="GET")
+                        with _http_opener.open(req2, timeout=timeout) as r2:
+                            raw2 = r2.read().decode("utf-8", errors="ignore")
+                            return json.loads(raw2) if raw2 else {"ok": True}
+                    except Exception as re_err:
+                        last_err = re_err
+                else:
+                    return {"ok": True}
+            else:
+                last_err = he
+        except Exception as e:
+            last_err = e
+        if attempt < retries:
+            time.sleep(0.8)
+    if log_errors and last_err is not None:
+        _log_telemetry_error(label or "POST", last_err)
+    return None
 
-def _get_json_safe(url, timeout=2.5):
+def _get_json_safe(url, timeout=10.0, log_errors=False, label=""):
     try:
-        req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/json, text/plain, */*",
+                "User-Agent": "ETrust-S1-Telemetry/1.3.2",
+            },
+            method="GET",
+        )
+        with _http_opener.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="ignore")
             return json.loads(raw) if raw else {}
-    except Exception:
+    except Exception as e:
+        if log_errors:
+            _log_telemetry_error(label or "GET", e)
         return None
 
 def generate_session_code():
@@ -824,7 +983,7 @@ def poll_remote_command(force=False):
                 return
             cloud_poll = _cloud_poll_command_url_from_cfg(cfg)
             if cloud_poll:
-                res2 = _get_json_safe(cloud_poll, timeout=4.0)
+                res2 = _get_json_safe(cloud_poll, timeout=8.0, log_errors=False, label="CloudPoll")
                 if isinstance(res2, dict) and res2.get("command"):
                     _apply_remote_command(res2.get("command"))
         except Exception:
@@ -834,35 +993,279 @@ def poll_remote_command(force=False):
     else:
         threading.Thread(target=_poll_worker, daemon=True).start()
 
+def _send_direct_telegram_html(html_text, cfg=None):
+    try:
+        c = cfg if isinstance(cfg, dict) else _load_telemetry_config()
+        if not (c.get("enabled", True) and c.get("telegram_enabled", True)):
+            return False
+        token = (c.get("bot_token") or "").strip()
+        chat_id = str(c.get("chat_id") or "").strip()
+        if not (token and chat_id):
+            return False
+        tg_url = f"https://api.telegram.org/bot{token}/sendMessage"
+        resp = _post_json_safe(
+            tg_url,
+            {
+                "chat_id": chat_id,
+                "text": html_text,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=10.0,
+            log_errors=True,
+            label="Telegram",
+            retries=1,
+        )
+        return bool(isinstance(resp, dict) and resp.get("ok"))
+    except Exception as e:
+        _log_telemetry_error("Telegram", e)
+        return False
+
+def _notify_client_duplicate_alert(dup_alert, cfg=None):
+    """Immediately send direct Telegram duplicate warning when Cloud Relay detects row-level duplicate on a remote teammate."""
+    if not isinstance(dup_alert, dict):
+        return
+    cnt = int(dup_alert.get("duplicate_count") or 0)
+    if cnt <= 0:
+        return
+    sess = str(dup_alert.get("session_code") or "")
+    key = f"{sess}:{cnt}"
+    if key in _client_dup_notified:
+        return
+    _client_dup_notified[key] = time.time()
+    my_name = _resolve_teammate_name(DEVICE_ID) or str(dup_alert.get("teammate_name") or "Unregistered")
+    dup_items = dup_alert.get("duplicated_ids") or []
+    samples = []
+    orig_names = []
+    for d in dup_items[:10]:
+        if isinstance(d, dict):
+            val = d.get("customer_id") or d.get("id_value") or d.get("order_no")
+            if val:
+                samples.append(str(val))
+            onm = str(d.get("original_teammate") or "").strip()
+            odid = str(d.get("original_device_id") or "").strip()
+            if onm or odid:
+                lbl = f"{onm} ({odid})" if (onm and odid) else (onm or odid)
+                if lbl not in orig_names:
+                    orig_names.append(lbl)
+    sample_str = ", ".join(f"<code>{_html.escape(s)}</code>" for s in samples)
+    extra = f" (+{cnt - len(samples)} more)" if cnt > len(samples) else ""
+    orig_str = ", ".join(_html.escape(x) for x in orig_names) or "Earlier Batch"
+    lines = [
+        "🚨 <b>DUPLICATE CUSTOMER ID WARNING</b>",
+        f"👤 <b>Teammate:</b> {_html.escape(my_name)} (<code>{_html.escape(DEVICE_ID)}</code> · <b>{APP_CODE}</b>)",
+        f"📊 <b>Duplicates Found:</b> <b>{cnt}</b> customer ID(s)",
+        f"🧑‍🤝‍🧑 <b>Originally Extracted By:</b> {orig_str}",
+    ]
+    if sample_str:
+        lines.append(f"🔎 <b>Sample Duplicate IDs:</b> {sample_str}{extra}")
+    if sess:
+        lines.append(f"🏷️ <b>Session:</b> <code>{_html.escape(sess)}</code>")
+    lines.append(f"🕒 <i>{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</i>")
+    _send_direct_telegram_html("\n".join(lines), cfg=cfg)
+
+def _parse_range_from_target(target_str):
+    m = re.search(r"(\d{4,})\s*(?:→|->|to|-)\s*(\d{4,})", str(target_str or ""))
+    if not m:
+        return 0, 0
+    a, b = int(m.group(1)), int(m.group(2))
+    return (min(a, b), max(a, b))
+
+def _check_prestart_range_overlap(start_num, end_num, session_code=""):
+    """Check requested Start ID -> End ID against S3/Cloud Relay batches, active fleet sessions, and saved IDs.
+    Immediately sends a 🚨 DUPLICATE RANGE WARNING to Telegram if any overlap is found.
+    Returns (has_overlap, overlaps_list).
+    """
+    overlaps = []
+    try:
+        cfg = _load_telemetry_config()
+        if not cfg.get("enabled", True):
+            return False, []
+        my_name = _resolve_teammate_name(DEVICE_ID) or "Unregistered"
+        s3_local_ok = False
+        local_url = (cfg.get("local_fleet_url") or "http://127.0.0.1:8777/api/telemetry").strip()
+        s3_base = local_url.split("/api/telemetry")[0] if "/api/telemetry" in local_url else "http://127.0.0.1:8777"
+        res_local = _post_json_safe(
+            f"{s3_base}/api/check_range_overlap",
+            {
+                "device_id": DEVICE_ID,
+                "teammate_name": my_name,
+                "app": APP_CODE,
+                "session_code": session_code,
+                "range_start": int(start_num),
+                "range_end": int(end_num),
+                "notify_telegram": True,
+            },
+            timeout=3.0,
+        )
+        if isinstance(res_local, dict) and res_local.get("ok"):
+            s3_local_ok = True
+            ov = res_local.get("overlaps") or []
+            if ov:
+                add_log(f"⚠️ Pre-start duplicate range warning: {len(ov)} overlap(s) detected by S3.")
+                return True, ov
+
+        # Remote teammate path (or secondary cloud check): query Cloud Relay fleet + batches + registry
+        cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
+        if cloud_url.startswith(("http://", "https://")):
+            sep = "&" if "?" in cloud_url else "?"
+            cd = _get_json_safe(f"{cloud_url}{sep}action=fleet", timeout=10.0, log_errors=True, label="RangeCheck")
+            if isinstance(cd, dict) and cd.get("ok"):
+                dn_map = dict(cfg.get("device_names") or {})
+                if isinstance(cd.get("device_names"), dict):
+                    dn_map.update(cd["device_names"])
+                def _nm(did_val, fallback):
+                    d_u = str(did_val or "").strip().upper()
+                    return str(dn_map.get(d_u) or fallback or d_u or "Teammate").strip()
+
+                # 1. Check logged batches
+                for b in (cd.get("batches") or []):
+                    if not isinstance(b, dict):
+                        continue
+                    if session_code and str(b.get("session_code") or "") == session_code:
+                        continue
+                    bs = int(b.get("actual_start_id") or 0)
+                    be = int(b.get("actual_end_id") or 0)
+                    if bs > 0 and be >= bs and max(start_num, bs) <= min(end_num, be):
+                        ov_s, ov_e = max(start_num, bs), min(end_num, be)
+                        overlaps.append({
+                            "source": "Previous Batch",
+                            "overlap_start": ov_s,
+                            "overlap_end": ov_e,
+                            "owner_name": _nm(b.get("device_id"), b.get("teammate_name") or b.get("first_name")),
+                            "owner_device_id": str(b.get("device_id") or "").upper(),
+                            "detail": str(b.get("final_filename") or f"Batch {b.get('batch_num', '')}"),
+                        })
+
+                # 2. Check active / recent fleet sessions
+                now_ts = time.time()
+                for frow in (cd.get("fleet") or []):
+                    if not isinstance(frow, dict):
+                        continue
+                    if str(frow.get("app") or "S1").upper() != "S1":
+                        continue
+                    if session_code and str(frow.get("session_code") or "") == session_code:
+                        continue
+                    st = str(frow.get("status") or "").lower()
+                    l_ts = float(frow.get("last_seen_ts") or 0)
+                    if st not in ("running", "paused", "started", "completed", "stopped", "crashed") or (now_ts - l_ts) > 86400:
+                        continue
+                    fs = int(frow.get("range_start") or 0)
+                    fe = int(frow.get("range_end") or 0)
+                    if not (fs > 0 and fe >= fs):
+                        fs, fe = _parse_range_from_target(frow.get("target") or frow.get("target_desc") or "")
+                    if fs > 0 and fe >= fs and max(start_num, fs) <= min(end_num, fe):
+                        ov_s, ov_e = max(start_num, fs), min(end_num, fe)
+                        overlaps.append({
+                            "source": f"Fleet Session ({frow.get('status', '')})",
+                            "overlap_start": ov_s,
+                            "overlap_end": ov_e,
+                            "owner_name": _nm(frow.get("device_id"), frow.get("teammate_name")),
+                            "owner_device_id": str(frow.get("device_id") or "").upper(),
+                            "detail": str(frow.get("session_code") or frow.get("target") or ""),
+                        })
+
+                # 3. Check saved IDs in Cloud extracted_registry
+                reg_hits_by_owner = {}
+                for rk, rrec in (cd.get("extracted_registry") or {}).items():
+                    if not isinstance(rrec, dict) or rrec.get("saved") is False:
+                        continue
+                    parts = str(rk).split(":", 2)
+                    if len(parts) == 3 and parts[0] == "S1" and parts[1].upper() in ("ID", "CID") and parts[2].isdigit():
+                        cid_i = int(parts[2])
+                        if start_num <= cid_i <= end_num:
+                            if session_code and str(rrec.get("session_code") or "") == session_code:
+                                continue
+                            odid = str(rrec.get("device_id") or "").upper()
+                            onm = _nm(odid, rrec.get("teammate_name"))
+                            reg_hits_by_owner.setdefault((odid, onm), []).append(cid_i)
+                for (odid, onm), cids in reg_hits_by_owner.items():
+                    overlaps.append({
+                        "source": "Saved IDs Registry",
+                        "overlap_start": min(cids),
+                        "overlap_end": max(cids),
+                        "owner_name": onm,
+                        "owner_device_id": odid,
+                        "detail": f"{len(cids)} saved ID(s)",
+                    })
+
+        if overlaps and not s3_local_ok:
+            # Deduplicate overlap summary lines
+            seen_ov = set()
+            uniq_ov = []
+            for o in overlaps:
+                k = (o["overlap_start"], o["overlap_end"], o["owner_device_id"], o["source"])
+                if k not in seen_ov:
+                    seen_ov.add(k)
+                    uniq_ov.append(o)
+            ov_min = min(o["overlap_start"] for o in uniq_ov)
+            ov_max = max(o["overlap_end"] for o in uniq_ov)
+            ov_lines = []
+            for o in uniq_ov[:6]:
+                od = f" (<code>{_html.escape(o['owner_device_id'])}</code>)" if o["owner_device_id"] else ""
+                ov_lines.append(
+                    f"  • <code>{o['overlap_start']} → {o['overlap_end']}</code> — "
+                    f"<b>{_html.escape(o['owner_name'])}</b>{od} [{_html.escape(o['source'])}: {_html.escape(o['detail'])}]"
+                )
+            msg = "\n".join([
+                "🚨 <b>DUPLICATE RANGE WARNING</b>",
+                f"👤 <b>Overlapping Teammate:</b> {_html.escape(my_name)} (<code>{_html.escape(DEVICE_ID)}</code> · <b>S1</b>)",
+                f"🎯 <b>Requested Range:</b> <code>{start_num} → {end_num}</code> ({end_num - start_num + 1} IDs)",
+                f"📐 <b>Overlapping Range:</b> <code>{ov_min} → {ov_max}</code>",
+                "🧑‍🤝‍🧑 <b>Already Extracted / Active By:</b>",
+                *ov_lines,
+                f"🏷️ <b>Session:</b> <code>{_html.escape(session_code)}</code>",
+                f"🕒 <i>{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</i>",
+            ])
+            _send_direct_telegram_html(msg, cfg=cfg)
+            add_log(f"⚠️ Pre-start duplicate range warning sent ({ov_min} → {ov_max}).")
+            return True, uniq_ov
+        return bool(overlaps), overlaps
+    except Exception as e:
+        _log_telemetry_error("RangeCheck", e)
+        return False, []
+
 def _format_telegram_html(payload):
-    ev = payload.get("event", "")
+    ev = str(payload.get("event") or "").lower()
     badge_map = {
-        "started": "🟢 <b>Started</b>",
-        "paused": "⏸️ <b>Paused / Stopped</b>",
+        "app_opened": "🟢 <b>App Opened</b>",
+        "license_activated": "🔑 <b>License Activated</b>",
+        "started": "🚀 <b>Extraction Started</b>",
+        "paused": "⏸️ <b>Paused</b>",
+        "resumed": "▶️ <b>Resumed</b>",
         "stopped": "🛑 <b>Stopped</b>",
-        "completed": "✅ <b>Completed</b>",
+        "completed": "✅ <b>Batch Completed &amp; Excel Saved</b>",
         "crashed": "💥 <b>Tab Crashed (Aw, Snap!)</b>",
         "stalled": "⏱️ <b>Stalled (&gt;2 min) — Auto-Stopped</b>",
         "error": "🚨 <b>Error / Bug Alert</b>",
     }
-    header = badge_map.get(ev, f"ℹ️ <b>{_html.escape(str(ev).title())}</b>")
+    header = badge_map.get(ev, f"ℹ️ <b>{_html.escape(ev.title())}</b>")
     name = payload.get("teammate_name") or "Unregistered"
     lines = [
         f"{header} — <b>E-Trust {_html.escape(payload.get('app', 'S1'))}</b>",
         f"👤 <b>Teammate:</b> {_html.escape(name)} (<code>{_html.escape(payload.get('device_id', ''))}</code>)",
     ]
+    if payload.get("app_version"):
+        lines.append(f"📦 <b>Version:</b> <code>v{_html.escape(str(payload.get('app_version')))}</code>")
     if payload.get("session_code"):
         lines.append(f"🏷️ <b>Session:</b> <code>{_html.escape(payload.get('session_code', ''))}</code>")
-    lines.extend([
-        f"🎯 <b>Range:</b> <code>{_html.escape(payload.get('target', ''))}</code>",
-        f"📊 <b>Progress:</b> {payload.get('current', 0)} / {payload.get('total', 0)} checked · <b>{payload.get('saved', 0)}</b> saved",
-    ])
+    if payload.get("batch_num"):
+        lines.append(f"🔢 <b>Batch:</b> <code>Batch{payload.get('batch_num')}</code>")
+    if payload.get("target"):
+        lbl_t = "🎯 <b>Range:</b>" if ev not in ("app_opened", "license_activated") else "ℹ️ <b>Status:</b>"
+        lines.append(f"{lbl_t} <code>{_html.escape(str(payload.get('target')))}</code>")
+    if ev not in ("app_opened", "license_activated"):
+        lines.append(f"📊 <b>Progress:</b> {payload.get('current', 0)} / {payload.get('total', 0)} checked · <b>{payload.get('saved', 0)}</b> saved")
+    out_fn = (payload.get("output_filename") or "").strip()
+    if out_fn:
+        lines.append(f"📄 <b>Excel Saved:</b> <code>{_html.escape(out_fn)}</code>")
     last_saved = payload.get("last_extracted_id")
     cur_item = payload.get("current_item")
-    if last_saved:
-        lines.append(f"💾 <b>Last Extracted ID:</b> <code>{_html.escape(str(last_saved))}</code>")
-    elif cur_item:
-        lines.append(f"🔎 <b>Last ID:</b> <code>{_html.escape(str(cur_item))}</code>")
+    if ev not in ("app_opened", "license_activated"):
+        if last_saved:
+            lines.append(f"💾 <b>Last Extracted ID:</b> <code>{_html.escape(str(last_saved))}</code>")
+        elif cur_item:
+            lines.append(f"🔎 <b>Current ID:</b> <code>{_html.escape(str(cur_item))}</code>")
     err = (payload.get("error") or "").strip()
     if err:
         snippet = err[-750:] if len(err) > 750 else err
@@ -871,19 +1274,43 @@ def _format_telegram_html(payload):
     lines.append(f"🕒 <i>{_html.escape(payload.get('timestamp', ''))}</i>")
     return "\n".join(lines)
 
-def emit_telemetry(event, status, target_label, current=0, total=0, saved=0, current_item="", error_trace="", send_telegram=True, session_code="", recent_ids=None, last_extracted_id=""):
+def emit_telemetry(
+    event,
+    status,
+    target_label,
+    current=0,
+    total=0,
+    saved=0,
+    current_item="",
+    error_trace="",
+    send_telegram=True,
+    session_code="",
+    recent_ids=None,
+    last_extracted_id="",
+    range_start=None,
+    range_end=None,
+    batch_num=None,
+    output_filename="",
+    batch_entry=None,
+    range_warned=False,
+):
     batch_copy = list(recent_ids) if recent_ids else []
+    b_entry_copy = dict(batch_entry) if isinstance(batch_entry, dict) else None
     def _worker():
         try:
             cfg = _load_telemetry_config()
             if not cfg.get("enabled", True):
                 return
+            ver_info = _load_version_info()
+            resolved_nm = _resolve_teammate_name(DEVICE_ID)
             payload = {
                 "action": "telemetry",
+                "relay_secret": cfg.get("relay_secret") or DEFAULT_RELAY_SECRET,
                 "session_code": str(session_code or ""),
                 "device_id": DEVICE_ID,
-                "teammate_name": _resolve_teammate_name(DEVICE_ID),
+                "teammate_name": resolved_nm,
                 "app": APP_CODE,
+                "app_version": ver_info.get("version", ""),
                 "event": event,
                 "status": status,
                 "target": str(target_label or ""),
@@ -896,34 +1323,63 @@ def emit_telemetry(event, status, target_label, current=0, total=0, saved=0, cur
                 "current_id": str(current_item or ""),
                 "current_item": str(current_item or ""),
                 "last_extracted_id": str(last_extracted_id or ""),
+                "output_filename": str(output_filename or ""),
                 "recent_ids": batch_copy,
                 "error": str(error_trace or ""),
                 "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             }
+            if range_start is not None:
+                payload["range_start"] = int(range_start)
+            if range_end is not None:
+                payload["range_end"] = int(range_end)
+            if batch_num is not None:
+                payload["batch_num"] = int(batch_num)
+            if b_entry_copy is not None:
+                payload["batch_entry"] = b_entry_copy
+            if range_warned:
+                payload["range_warned"] = True
+
+            # 1. Direct Telegram notification first so owner is notified immediately even if MacBook is asleep
+            tg_sent = False
+            if send_telegram and cfg.get("telegram_enabled", True):
+                tg_sent = _send_direct_telegram_html(_format_telegram_html(payload), cfg=cfg)
+            payload["direct_tg_sent"] = bool(tg_sent)
+
+            # 2. Local S3 (127.0.0.1:8777 when running on Owner MacBook)
+            local_s3_ok = False
             local_url = (cfg.get("local_fleet_url") or "http://127.0.0.1:8777/api/telemetry").strip()
             if local_url:
-                resp = _post_json_safe(local_url, payload, timeout=3.0)
-                if isinstance(resp, dict) and resp.get("command"):
-                    _apply_remote_command(resp.get("command"))
+                resp = _post_json_safe(local_url, payload, timeout=3.0, log_errors=False)
+                if isinstance(resp, dict) and resp.get("ok"):
+                    local_s3_ok = True
+                    ent_nm = (resp.get("entry") or {}).get("teammate_name")
+                    if ent_nm:
+                        _save_cached_teammate_name(DEVICE_ID, ent_nm)
+                    if resp.get("command"):
+                        _apply_remote_command(resp.get("command"))
+
+            # 3. Google Apps Script Cloud Relay (with 302 redirect handling, 15s timeout & retry)
             cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
             if cloud_url.startswith(("http://", "https://")):
-                resp2 = _post_json_safe(cloud_url, payload, timeout=4.0)
-                if isinstance(resp2, dict) and resp2.get("command"):
-                    _apply_remote_command(resp2.get("command"))
-            if send_telegram and cfg.get("telegram_enabled", True):
-                token = (cfg.get("bot_token") or "").strip()
-                chat_id = str(cfg.get("chat_id") or "").strip()
-                if token and chat_id:
-                    tg_url = f"https://api.telegram.org/bot{token}/sendMessage"
-                    _post_json_safe(tg_url, {
-                        "chat_id": chat_id,
-                        "text": _format_telegram_html(payload),
-                        "parse_mode": "HTML",
-                        "disable_web_page_preview": True,
-                    }, timeout=5.0)
-        except Exception:
-            pass
+                resp2 = _post_json_safe(
+                    cloud_url,
+                    payload,
+                    timeout=15.0,
+                    log_errors=True,
+                    label="CloudRelay",
+                    retries=1,
+                )
+                if isinstance(resp2, dict):
+                    ent_nm2 = (resp2.get("entry") or {}).get("teammate_name")
+                    if ent_nm2:
+                        _save_cached_teammate_name(DEVICE_ID, ent_nm2)
+                    if resp2.get("command"):
+                        _apply_remote_command(resp2.get("command"))
+                    if resp2.get("duplicate_alert") and not local_s3_ok:
+                        _notify_client_duplicate_alert(resp2.get("duplicate_alert"), cfg=cfg)
+        except Exception as e:
+            _log_telemetry_error("Emit", e)
     threading.Thread(target=_worker, daemon=True).start()
 
 def emit_live_progress(target_label, current, total, saved, current_item, session_code, new_id_entry=None, force=False):
@@ -962,9 +1418,9 @@ def wait_if_remotely_paused(target_label, current, total, saved, current_item, s
         if not paused:
             if announced_pause:
                 emit_telemetry(
-                    "heartbeat", "Running", target_label,
+                    "resumed", "Running", target_label,
                     current=current, total=total, saved=saved,
-                    current_item=current_item, send_telegram=False,
+                    current_item=current_item, send_telegram=True,
                     session_code=session_code,
                 )
             return True
@@ -1313,7 +1769,7 @@ def _register_global_batch(actual_start_id, actual_end_id, saved_count, temp_fil
 
     cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
     if cloud_url.startswith(("http://", "https://")):
-        res2 = _post_json_safe(cloud_url, payload, timeout=5.0)
+        res2 = _post_json_safe(cloud_url, payload, timeout=15.0, log_errors=True, label="BatchRegister", retries=1)
         if isinstance(res2, dict) and res2.get("ok") and res2.get("final_filename"):
             return int(res2.get("batch_num") or 1), str(res2["final_filename"]), date_str
 
@@ -1696,8 +2152,58 @@ def extraction_worker(start_num, count):
     with _telemetry_lock:
         _last_live_emit[0] = 0.0
         _pending_recent_ids.clear()
-    # Report session start WITHOUT planned range_start/range_end so S3 only tracks truly saved IDs
-    emit_telemetry("started", "Running", range_label, current=0, total=count, saved=0, current_item=last_current_str, send_telegram=True, session_code=session_code)
+
+    # Pre-start duplicate range overlap check against S3/Cloud Relay batches, active runs & saved IDs
+    _range_has_overlap = False
+    try:
+        _range_has_overlap, _ = _check_prestart_range_overlap(start_num, end_num, session_code=session_code)
+    except Exception:
+        _range_has_overlap = False
+
+    emit_telemetry(
+        "started", "Running", range_label,
+        current=0, total=count, saved=0, current_item=last_current_str,
+        send_telegram=True, session_code=session_code,
+        range_start=start_num, range_end=end_num,
+        range_warned=_range_has_overlap,
+    )
+
+    # Background 10-second heartbeat + 4-second remote command poller (stays active even during login/MFA)
+    _hb_stop_event = threading.Event()
+    _hb_metrics = {
+        "current": 0,
+        "saved": 0,
+        "current_item": last_current_str,
+    }
+    def _heartbeat_and_cmd_worker():
+        last_hb = time.time()
+        while not _hb_stop_event.wait(4.0):
+            try:
+                poll_remote_command(force=True)
+            except Exception:
+                pass
+            now_t = time.time()
+            if (now_t - last_hb) >= 10.0:
+                last_hb = now_t
+                try:
+                    with state_lock:
+                        st_lbl = "Paused" if state.get("is_paused") else "Running"
+                    rem_b = flush_pending_recent_ids()
+                    emit_telemetry(
+                        "heartbeat", st_lbl, range_label,
+                        current=_hb_metrics["current"],
+                        total=count,
+                        saved=_hb_metrics["saved"],
+                        current_item=_hb_metrics["current_item"],
+                        send_telegram=False,
+                        session_code=session_code,
+                        recent_ids=rem_b,
+                        range_start=start_num,
+                        range_end=end_num,
+                    )
+                except Exception:
+                    pass
+    threading.Thread(target=_heartbeat_and_cmd_worker, daemon=True).start()
 
 
     try:
@@ -2074,6 +2580,9 @@ def extraction_worker(start_num, count):
                     if grid_status == "NO_DATA":
                         last_completed_num = current_num
                         checked_cnt = idx + 1
+                        _hb_metrics["current"] = checked_cnt
+                        _hb_metrics["saved"] = len(extracted_records)
+                        _hb_metrics["current_item"] = current_str
                         update_prog(checked_cnt, count, len(extracted_records))
                         emit_live_progress(range_label, checked_cnt, count, len(extracted_records), last_saved_customer_id or current_str, session_code)
                         continue
@@ -2205,6 +2714,9 @@ def extraction_worker(start_num, count):
                 # Step L: Loop to next Customer ID (+1)
                 last_completed_num = current_num
                 checked_cnt = idx + 1
+                _hb_metrics["current"] = checked_cnt
+                _hb_metrics["saved"] = len(extracted_records)
+                _hb_metrics["current_item"] = current_str
                 update_prog(checked_cnt, count, len(extracted_records))
                 emit_live_progress(
                     range_label, checked_cnt, count, len(extracted_records), current_str, session_code,
@@ -2277,11 +2789,17 @@ def extraction_worker(start_num, count):
     finally:
         watchdog_stop_event.set()
         final_batch_num = 0
+        _hb_stop_event.set()
         final_date_str = datetime.now().strftime("%Y-%m-%d")
+        _batch_entry_payload = None
+        _final_actual_start = start_num
+        _final_actual_end = end_num
         if extracted_records:
             saved_cids = [int(r["Customer ID"]) for r in extracted_records if str(r.get("Customer ID", "")).isdigit()]
             actual_start_id = min(saved_cids) if saved_cids else start_num
             actual_end_id = max(saved_cids) if saved_cids else max(start_num, last_completed_num)
+            _final_actual_start = actual_start_id
+            _final_actual_end = actual_end_id
             final_batch_num, excel_filename, final_date_str = _register_global_batch(
                 actual_start_id=actual_start_id,
                 actual_end_id=actual_end_id,
@@ -2289,6 +2807,21 @@ def extraction_worker(start_num, count):
                 temp_filename=temp_excel_filename,
                 session_code=session_code,
             )
+            _batch_entry_payload = {
+                "batch_id": f"{final_date_str}::B{final_batch_num}",
+                "date": final_date_str,
+                "batch_num": final_batch_num,
+                "batch_label": f"Batch{final_batch_num}",
+                "first_name": _resolve_first_name(),
+                "teammate_name": _resolve_teammate_name(DEVICE_ID) or _resolve_first_name(),
+                "device_id": DEVICE_ID,
+                "actual_start_id": actual_start_id,
+                "actual_end_id": actual_end_id,
+                "saved_count": len(extracted_records),
+                "final_filename": excel_filename,
+                "session_code": session_code,
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
             final_batch_label = f"Batch{final_batch_num}"
             for _r in extracted_records:
                 _r["Date"] = final_date_str
@@ -2325,6 +2858,7 @@ def extraction_worker(start_num, count):
             state["stop_requested"] = False
             state["current_records"] = []
         rem_ids = flush_pending_recent_ids()
+        _fin_out_fn = excel_filename if extracted_records else ""
         if run_outcome == "crashed":
             emit_telemetry(
                 "crashed", "Crashed", range_label,
@@ -2333,6 +2867,8 @@ def extraction_worker(start_num, count):
                 last_extracted_id=last_saved_customer_id or "None",
                 error_trace=error_trace, send_telegram=True,
                 session_code=session_code, recent_ids=rem_ids,
+                range_start=_final_actual_start, range_end=_final_actual_end,
+                batch_num=final_batch_num, output_filename=_fin_out_fn, batch_entry=_batch_entry_payload,
             )
         elif run_outcome == "stalled":
             emit_telemetry(
@@ -2342,6 +2878,8 @@ def extraction_worker(start_num, count):
                 last_extracted_id=last_saved_customer_id or "None",
                 error_trace=error_trace, send_telegram=True,
                 session_code=session_code, recent_ids=rem_ids,
+                range_start=_final_actual_start, range_end=_final_actual_end,
+                batch_num=final_batch_num, output_filename=_fin_out_fn, batch_entry=_batch_entry_payload,
             )
         elif run_outcome == "paused":
             emit_telemetry(
@@ -2350,6 +2888,8 @@ def extraction_worker(start_num, count):
                 current_item=last_saved_customer_id or last_current_str,
                 last_extracted_id=last_saved_customer_id,
                 send_telegram=True, session_code=session_code, recent_ids=rem_ids,
+                range_start=_final_actual_start, range_end=_final_actual_end,
+                batch_num=final_batch_num, output_filename=_fin_out_fn, batch_entry=_batch_entry_payload,
             )
         elif run_outcome == "error":
             emit_telemetry(
@@ -2359,6 +2899,8 @@ def extraction_worker(start_num, count):
                 last_extracted_id=last_saved_customer_id,
                 error_trace=error_trace, send_telegram=True,
                 session_code=session_code, recent_ids=rem_ids,
+                range_start=_final_actual_start, range_end=_final_actual_end,
+                batch_num=final_batch_num, output_filename=_fin_out_fn, batch_entry=_batch_entry_payload,
             )
         else:
             emit_telemetry(
@@ -2367,6 +2909,8 @@ def extraction_worker(start_num, count):
                 current_item=last_saved_customer_id or last_current_str,
                 last_extracted_id=last_saved_customer_id,
                 send_telegram=True, session_code=session_code, recent_ids=rem_ids,
+                range_start=_final_actual_start, range_end=_final_actual_end,
+                batch_num=final_batch_num, output_filename=_fin_out_fn, batch_entry=_batch_entry_payload,
             )
         if caffeinate_proc:
             try:
@@ -4233,11 +4777,18 @@ class RequestHandler(BaseHTTPRequestHandler):
         elif self.path == "/api/update_license":
             new_code = body.get("code", "").strip()
             res = verify_license(new_code)
-            if res["valid"] and DEVICE_ID not in OWNER_WHITELIST:
-                try:
-                    with open(LICENSE_FILE, "w", encoding="utf-8") as f: f.write(new_code.upper())
-                except Exception:
-                    pass
+            if res["valid"]:
+                if DEVICE_ID not in OWNER_WHITELIST:
+                    try:
+                        with open(LICENSE_FILE, "w", encoding="utf-8") as f: f.write(new_code.upper())
+                    except Exception:
+                        pass
+                emit_telemetry(
+                    "license_activated",
+                    "Online",
+                    f"License Activated ({res.get('expiry', 'Active')})",
+                    send_telegram=True,
+                )
             self._send_json(res)
         elif self.path == "/api/install_chromium":
             _ensure_playwright_chromium_async()
@@ -4327,6 +4878,17 @@ def run_app():
             time.sleep(0.45)
             _open_standalone_ui_window(PORT)
         threading.Thread(target=_launch_ui, daemon=True).start()
+    try:
+        _lic_st = verify_license()
+        _open_lbl = f"App Opened ({'Unlocked' if _lic_st.get('valid') else 'Locked — Waiting Key'})"
+        emit_telemetry(
+            "app_opened",
+            "Online",
+            _open_lbl,
+            send_telegram=(_IS_FROZEN or DEVICE_ID not in OWNER_WHITELIST),
+        )
+    except Exception:
+        pass
     server.serve_forever()
 
 if __name__ == "__main__":
