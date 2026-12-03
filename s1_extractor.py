@@ -2,11 +2,17 @@
 # -*- coding: utf-8 -*-
 
 import os
+import re
 import sys
 import time
 import json
 import uuid
 import hmac
+import socket
+import shutil
+import zipfile
+import tempfile
+import webbrowser
 import html as _html
 import hashlib
 import traceback
@@ -14,7 +20,7 @@ import threading
 import subprocess
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 
@@ -22,12 +28,63 @@ import pandas as pd
 from playwright.sync_api import sync_playwright
 
 PORT = 8765
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+_IS_FROZEN = bool(getattr(sys, "frozen", False))
+BUNDLE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+BASE_DIR = (os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "ETrust_Suite", "ETrust_Extractor_S1") if sys.platform.startswith("win") else os.path.expanduser("~/ETrust_Suite/ETrust_Extractor_S1")) if _IS_FROZEN else os.path.dirname(os.path.abspath(__file__))
 EXCEL_DIR = os.path.join(BASE_DIR, "Excel_Files")
 LICENSE_FILE = os.path.join(BASE_DIR, "license.txt")
 HISTORY_FILE = os.path.join(BASE_DIR, "session_history.json")
+DAILY_COUNTER_FILE = os.path.join(BASE_DIR, "daily_batch_counter.json")
 VERSION_FILE = os.path.join(BASE_DIR, "version.json")
 BACKUPS_DIR = os.path.join(BASE_DIR, "BACKUPS")
+
+def _resource_path(filename):
+    for d in (BUNDLE_DIR, BASE_DIR):
+        cand = os.path.join(d, filename)
+        if os.path.exists(cand):
+            return cand
+    return os.path.join(BASE_DIR, filename)
+
+def _seed_frozen_defaults():
+    os.makedirs(BASE_DIR, exist_ok=True)
+    os.makedirs(EXCEL_DIR, exist_ok=True)
+    if not _IS_FROZEN:
+        return
+    # Never overwrite license.txt or Excel_Files; only seed telemetry_config.json if absent
+    # and sync bundled version.json when bundled version is newer.
+    b_tel = os.path.join(BUNDLE_DIR, "telemetry_config.json")
+    u_tel = os.path.join(BASE_DIR, "telemetry_config.json")
+    if os.path.isfile(b_tel) and not os.path.isfile(u_tel):
+        try:
+            shutil.copy2(b_tel, u_tel)
+        except Exception:
+            pass
+    b_ver = os.path.join(BUNDLE_DIR, "version.json")
+    if os.path.isfile(b_ver):
+        try:
+            with open(b_ver, "r", encoding="utf-8") as f:
+                bv = json.load(f)
+            need_copy = not os.path.isfile(VERSION_FILE)
+            if not need_copy:
+                with open(VERSION_FILE, "r", encoding="utf-8") as f:
+                    uv = json.load(f)
+                def _sv(v):
+                    return tuple(int(re.sub(r"[^0-9]", "", p) or 0) for p in str(v or "0.0.0").split(".")[:3])
+                if _sv(bv.get("version")) > _sv(uv.get("version")):
+                    need_copy = True
+            if need_copy:
+                shutil.copy2(b_ver, VERSION_FILE)
+        except Exception:
+            pass
+
+chromium_setup_lock = threading.Lock()
+chromium_setup_state = {
+    "ready": False,
+    "installing": False,
+    "percent": 0,
+    "message": "Checking browser engine...",
+    "error": "",
+}
 
 MASTER_OWNER_ID = ""
 OWNER_WHITELIST = set()
@@ -45,9 +102,13 @@ state = {
     "status_alert": "",
     "logs": ["[System] E-trust Extractor S1 Ready. Enter starting ID and click Start."],
     "last_id": 0,
-    "history": []
+    "history": [],
+    "current_records": [],
+    "latest_records": [],
+    "latest_filename": "",
 }
 state_lock = threading.Lock()
+_totals_cache = {"ts": 0.0, "data": None}
 state["progress"] = {"current": 0, "total": 0, "saved": 0, "percent": 0.0, "eta": "--:--"}
 _loop_t0 = [None]
 _telemetry_lock = threading.Lock()
@@ -55,6 +116,7 @@ _last_live_emit = [0.0]
 _last_cmd_poll = [0.0]
 _pending_recent_ids = []
 STALL_WATCHDOG_SEC = 120.0
+
 
 def open_path_os(path):
     try:
@@ -71,9 +133,9 @@ def open_path_os(path):
         return False
 
 def play_ding():
-    wav_path = os.path.join(BASE_DIR, "oven_ding.wav")
+    wav_path = _resource_path("oven_ding.wav")
     if not os.path.exists(wav_path):
-        wav_path = os.path.join(BASE_DIR, "oven_ding.wav")
+        wav_path = _resource_path("oven_ding.wav")
     try:
         if sys.platform == "darwin":
             subprocess.Popen(["afplay", wav_path])
@@ -165,6 +227,108 @@ def _parse_semver(ver_str):
         parts.append(0)
     return tuple(parts[:3])
 
+def _is_playwright_chromium_installed():
+    """Fast check (<5ms) whether Playwright Chromium is already installed on this Mac or Windows laptop."""
+    roots = []
+    env_p = (os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or "").strip()
+    if env_p and env_p != "0":
+        roots.append(env_p)
+    if sys.platform == "darwin":
+        roots.append(os.path.expanduser("~/Library/Caches/ms-playwright"))
+    elif sys.platform.startswith("win"):
+        lad = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
+        roots.append(os.path.join(lad, "ms-playwright"))
+    else:
+        roots.append(os.path.expanduser("~/.cache/ms-playwright"))
+    for r in roots:
+        if not r or not os.path.isdir(r):
+            continue
+        try:
+            for entry in os.listdir(r):
+                if not entry.startswith("chromium-"):
+                    continue
+                sub = os.path.join(r, entry)
+                if not os.path.isdir(sub):
+                    continue
+                for rel in (
+                    os.path.join("chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium"),
+                    os.path.join("chrome-mac-arm64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
+                    os.path.join("chrome-mac-x64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
+                    os.path.join("chrome-win", "chrome.exe"),
+                    os.path.join("chrome-win64", "chrome.exe"),
+                    os.path.join("chrome-linux", "chrome"),
+                ):
+                    if os.path.isfile(os.path.join(sub, rel)):
+                        return True
+        except Exception:
+            pass
+    return False
+
+def _install_playwright_chromium_worker():
+    """Zero-Terminal automatic Playwright Chromium downloader using Playwright's bundled Node driver."""
+    with chromium_setup_lock:
+        if chromium_setup_state["installing"]:
+            return
+        if _is_playwright_chromium_installed():
+            chromium_setup_state.update({"ready": True, "installing": False, "percent": 100, "message": "Browser engine ready", "error": ""})
+            return
+        chromium_setup_state.update({
+            "ready": False,
+            "installing": True,
+            "percent": 5,
+            "message": "First-time setup: Downloading browser engine (~150 MB)...",
+            "error": "",
+        })
+    try:
+        from playwright._impl._driver import compute_driver_executable, get_driver_env
+        driver_exec, driver_cli = compute_driver_executable()
+        cmd = [str(driver_exec), str(driver_cli), "install", "chromium"]
+        env = get_driver_env()
+        kw = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "bufsize": 1,
+            "env": env,
+        }
+        if sys.platform.startswith("win"):
+            kw["creationflags"] = 0x08000000
+        proc = subprocess.Popen(cmd, **kw)
+        last_line = ""
+        if proc.stdout:
+            for raw_ln in proc.stdout:
+                ln = (raw_ln or "").strip()
+                if not ln:
+                    continue
+                last_line = ln
+                m_pct = re.search(r"(\d{1,3})%", ln)
+                with chromium_setup_lock:
+                    if m_pct:
+                        p_val = max(5, min(99, int(m_pct.group(1))))
+                        chromium_setup_state["percent"] = p_val
+                        chromium_setup_state["message"] = f"First-time setup: Downloading browser engine ({p_val}%)..."
+                    elif "downloading" in ln.lower():
+                        chromium_setup_state["message"] = "First-time setup: Downloading Chromium browser engine..."
+        rc = proc.wait()
+        if rc == 0 or _is_playwright_chromium_installed():
+            with chromium_setup_lock:
+                chromium_setup_state.update({"ready": True, "installing": False, "percent": 100, "message": "Browser engine ready!", "error": ""})
+            add_log("✅ First-time setup complete: Browser engine installed automatically.")
+        else:
+            err_msg = last_line or f"Installer exited with code {rc}"
+            with chromium_setup_lock:
+                chromium_setup_state.update({"ready": False, "installing": False, "percent": 0, "message": "Browser setup needs retry", "error": err_msg[:220]})
+    except Exception as e:
+        with chromium_setup_lock:
+            chromium_setup_state.update({"ready": False, "installing": False, "percent": 0, "message": "Browser setup needs retry", "error": str(e)[:220]})
+
+def _ensure_playwright_chromium_async():
+    if _is_playwright_chromium_installed():
+        with chromium_setup_lock:
+            chromium_setup_state.update({"ready": True, "installing": False, "percent": 100, "message": "Browser engine ready", "error": ""})
+        return
+    threading.Thread(target=_install_playwright_chromium_worker, daemon=True).start()
+
 def check_for_update():
     info = _load_version_info()
     cur_ver = info["version"]
@@ -188,22 +352,31 @@ def check_for_update():
             return {"ok": False, "error": "Invalid update manifest format."}
         s1_obj = manifest.get("s1") if isinstance(manifest.get("s1"), dict) else {}
         latest = str(s1_obj.get("version") or manifest.get("s1_version") or manifest.get("version") or manifest.get("tag_name") or cur_ver).strip().lstrip("vV")
-        dl_url = str(s1_obj.get("url") or manifest.get("s1_url") or manifest.get("download_url") or "").strip()
-        if not dl_url and isinstance(manifest.get("assets"), list):
-            for asset in manifest["assets"]:
-                aname = str(asset.get("name") or "").lower()
-                if aname.endswith(".py") and ("extractor" in aname or "s1" in aname):
-                    dl_url = str(asset.get("browser_download_url") or "").strip()
-                    break
+        rel_url = str(manifest.get("release_url") or "https://github.com/AriefCarlos/etrust-suite-releases/releases/latest").strip()
+        if _IS_FROZEN:
+            if sys.platform.startswith("win"):
+                dl_url = str(s1_obj.get("win_zip_url") or manifest.get("s1_win_zip_url") or rel_url).strip()
+            else:
+                dl_url = str(s1_obj.get("mac_zip_url") or manifest.get("s1_mac_zip_url") or rel_url).strip()
+        else:
+            dl_url = str(s1_obj.get("url") or manifest.get("s1_url") or manifest.get("download_url") or "").strip()
+            if not dl_url and isinstance(manifest.get("assets"), list):
+                for asset in manifest["assets"]:
+                    aname = str(asset.get("name") or "").lower()
+                    if aname.endswith(".py") and ("extractor" in aname or "s1" in aname):
+                        dl_url = str(asset.get("browser_download_url") or "").strip()
+                        break
         notes = str(manifest.get("notes") or manifest.get("body") or "").strip()
         avail = _parse_semver(latest) > _parse_semver(cur_ver) and bool(dl_url)
         return {
             "ok": True,
             "configured": True,
+            "is_frozen": _IS_FROZEN,
             "current_version": cur_ver,
             "latest_version": latest,
             "update_available": avail,
             "download_url": dl_url,
+            "release_url": rel_url,
             "notes": notes,
             "message": f"Update v{latest} available!" if avail else f"You are up to date (v{cur_ver}).",
         }
@@ -216,6 +389,112 @@ def check_for_update():
         }
 
 _active_http_server = [None]
+
+def _apply_frozen_binary_update(dl_url, target_ver, info):
+    """Self-update compiled Windows .exe or macOS .app from a release .zip while preserving user data."""
+    if not dl_url.lower().endswith(".zip"):
+        try:
+            webbrowser.open(dl_url)
+        except Exception:
+            pass
+        return {"ok": True, "version": target_ver or info["version"], "message": f"Opened download page for v{target_ver}."}
+    try:
+        req = urllib.request.Request(dl_url, headers={"User-Agent": "ETrust-S1-Updater/1.0"}, method="GET")
+        with urllib.request.urlopen(req, timeout=60.0) as resp:
+            zip_bytes = resp.read()
+    except Exception as e:
+        rel_fallback = "https://github.com/AriefCarlos/etrust-suite-releases/releases/latest"
+        try:
+            webbrowser.open(rel_fallback)
+        except Exception:
+            pass
+        return {"ok": False, "error": f"Could not download compiled update package ({e}). Opened Releases page instead."}
+
+    tmp_dir = tempfile.mkdtemp(prefix="etrust_s1_upd_")
+    zip_path = os.path.join(tmp_dir, "update.zip")
+    with open(zip_path, "wb") as f:
+        f.write(zip_bytes)
+
+    if sys.platform.startswith("win"):
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            exe_member = next((n for n in zf.namelist() if n.lower().endswith("etrust_s1_extractor.exe")), None)
+            if not exe_member:
+                return {"ok": False, "error": "Downloaded zip did not contain ETrust_S1_Extractor.exe."}
+            new_exe = os.path.join(tmp_dir, "ETrust_S1_Extractor.exe")
+            with zf.open(exe_member) as src, open(new_exe, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+        cur_exe = os.path.abspath(sys.executable)
+        bat_path = os.path.join(tmp_dir, "apply_s1_update.bat")
+        with open(bat_path, "w", encoding="utf-8") as bf:
+            bf.write(
+                "@echo off\r\n"
+                "timeout /t 2 /nobreak >nul\r\n"
+                f'move /Y "{new_exe}" "{cur_exe}" >nul\r\n'
+                f'start "" "{cur_exe}"\r\n'
+                'del "%~f0"\r\n'
+            )
+        if target_ver:
+            info["version"] = target_ver
+            with open(VERSION_FILE, "w", encoding="utf-8") as vf:
+                json.dump(info, vf, indent=2)
+        def _win_restart():
+            time.sleep(0.8)
+            try:
+                if _active_http_server[0] is not None:
+                    _active_http_server[0].server_close()
+            except Exception:
+                pass
+            subprocess.Popen(["cmd", "/c", bat_path], creationflags=0x08000000)
+            os._exit(0)
+        threading.Thread(target=_win_restart, daemon=True).start()
+        return {"ok": True, "version": target_ver or info["version"], "message": f"Updating ETrust_S1_Extractor.exe to v{target_ver}..."}
+
+    # macOS compiled .app self-update
+    ext_dir = os.path.join(tmp_dir, "extracted")
+    os.makedirs(ext_dir, exist_ok=True)
+    subprocess.run(["ditto", "-x", "-k", zip_path, ext_dir], check=True)
+    new_app = ""
+    for root_d, dirs, _ in os.walk(ext_dir):
+        for d in dirs:
+            if d == "ETrust_S1_Extractor.app":
+                new_app = os.path.join(root_d, d)
+                break
+        if new_app:
+            break
+    if not new_app:
+        return {"ok": False, "error": "Downloaded Mac zip did not contain ETrust_S1_Extractor.app."}
+    cur_app = os.path.abspath(sys.executable)
+    while cur_app != "/" and not cur_app.endswith(".app"):
+        cur_app = os.path.dirname(cur_app)
+    if not cur_app.endswith(".app"):
+        return {"ok": False, "error": "Could not locate active .app bundle path."}
+    sh_path = os.path.join(tmp_dir, "apply_s1_update.sh")
+    with open(sh_path, "w", encoding="utf-8") as sf:
+        sf.write(
+            "#!/bin/bash\n"
+            "sleep 1.5\n"
+            f'rm -rf "{cur_app}"\n'
+            f'mv "{new_app}" "{cur_app}"\n'
+            f'xattr -cr "{cur_app}" 2>/dev/null || true\n'
+            f'open "{cur_app}"\n'
+            f'rm -rf "{tmp_dir}"\n'
+        )
+    os.chmod(sh_path, 0o755)
+    if target_ver:
+        info["version"] = target_ver
+        with open(VERSION_FILE, "w", encoding="utf-8") as vf:
+            json.dump(info, vf, indent=2)
+    def _mac_restart():
+        time.sleep(0.8)
+        try:
+            if _active_http_server[0] is not None:
+                _active_http_server[0].server_close()
+        except Exception:
+            pass
+        subprocess.Popen(["/bin/bash", sh_path], start_new_session=True)
+        os._exit(0)
+    threading.Thread(target=_mac_restart, daemon=True).start()
+    return {"ok": True, "version": target_ver or info["version"], "message": f"Updating ETrust_S1_Extractor.app to v{target_ver}..."}
 
 def apply_engine_update(download_url="", new_version=""):
     with state_lock:
@@ -234,6 +513,8 @@ def apply_engine_update(download_url="", new_version=""):
         target_ver = target_ver or chk.get("latest_version") or info["version"]
     if not (dl_url.startswith("https://") or dl_url.startswith("http://")):
         return {"ok": False, "error": "Invalid update download URL."}
+    if _IS_FROZEN:
+        return _apply_frozen_binary_update(dl_url, target_ver, info)
     try:
         req = urllib.request.Request(dl_url, headers={"User-Agent": "ETrust-S1-Updater/1.0"}, method="GET")
         with urllib.request.urlopen(req, timeout=15.0) as resp:
@@ -523,16 +804,33 @@ def wait_if_remotely_paused(target_label, current, total, saved, current_item, s
 def get_device_id():
     try:
         if sys.platform == "darwin":
-            cmd = "ioreg -rd1 -c IOPlatformExpertDevice | awk '/IOPlatformUUID/ { split($0, line, \"\\\"\"); printf(\"%s\\n\", line[4]); }'"
-            hw_uuid = subprocess.check_output(cmd, shell=True, text=True).strip()
-            if hw_uuid:
-                return hashlib.sha256(hw_uuid.encode()).hexdigest()[:8].upper()
+            out = subprocess.check_output(
+                ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            )
+            m = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', out)
+            if m and m.group(1).strip():
+                return hashlib.sha256(m.group(1).strip().encode()).hexdigest()[:8].upper()
         elif sys.platform.startswith("win"):
             import winreg
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography") as k:
+            access = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography", 0, access) as k:
                 mguid, _ = winreg.QueryValueEx(k, "MachineGuid")
                 if mguid and str(mguid).strip():
                     return hashlib.sha256(str(mguid).strip().encode()).hexdigest()[:8].upper()
+            try:
+                out = subprocess.check_output(
+                    ["wmic", "csproduct", "get", "uuid"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=0x08000000,
+                )
+                lines = [ln.strip() for ln in out.splitlines() if ln.strip() and "uuid" not in ln.lower()]
+                if lines:
+                    return hashlib.sha256(lines[0].encode()).hexdigest()[:8].upper()
+            except Exception:
+                pass
     except Exception:
         pass
     node = str(uuid.getnode())
@@ -755,26 +1053,167 @@ def load_history():
             except Exception:
                 pass
 
-def save_history_record(start_num, end_num, count_found, filename):
+def save_history_record(start_num, end_num, count_found, filename, batch_num=0, date_str=""):
     with state_lock:
         state["last_id"] = int(end_num)
+        now_dt = datetime.now()
+        d_str = date_str or now_dt.strftime("%Y-%m-%d")
         record = {
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "start_id": start_num,
-            "end_id": end_num,
-            "records_found": count_found,
+            "timestamp": now_dt.strftime("%Y-%m-%d %H:%M"),
+            "date": d_str,
+            "batch_num": int(batch_num or 0),
+            "start_id": int(start_num),
+            "end_id": int(end_num),
+            "records_found": int(count_found),
             "filename": filename if count_found > 0 else ""
         }
         state["history"].insert(0, record)
-        state["history"] = state["history"][:50]
+        state["history"] = state["history"][:80]
         payload = {"last_id": state["last_id"], "history": state["history"]}
         try:
             with open(HISTORY_FILE, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2, ensure_ascii=False)
         except Exception:
             pass
+    _totals_cache["ts"] = 0.0
 
 load_history()
+
+def _resolve_first_name():
+    full = _resolve_teammate_name(DEVICE_ID)
+    if not full:
+        cfg = _load_telemetry_config()
+        full = str(cfg.get("teammate_name") or cfg.get("first_name") or "").strip()
+    tok = (full.split()[0] if full.split() else "").strip()
+    cleaned = re.sub(r"[^A-Za-z0-9]", "", tok)
+    if not cleaned:
+        return "Arief" if DEVICE_ID in OWNER_WHITELIST else "Agent"
+    return cleaned[0].upper() + cleaned[1:] if len(cleaned) > 1 else cleaned.upper()
+
+def _local_next_daily_batch_num(date_str):
+    counters = {}
+    if os.path.exists(DAILY_COUNTER_FILE):
+        try:
+            with open(DAILY_COUNTER_FILE, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                counters = raw
+        except Exception:
+            pass
+    next_n = int(counters.get(date_str, 0)) + 1
+    counters[date_str] = next_n
+    try:
+        with open(DAILY_COUNTER_FILE, "w", encoding="utf-8") as f:
+            json.dump(counters, f, indent=2)
+    except Exception:
+        pass
+    return next_n
+
+def _register_global_batch(actual_start_id, actual_end_id, saved_count, temp_filename, session_code=""):
+    """Request global daily batch_num from S3 (8777) -> fallback Cloud Relay -> fallback local daily counter."""
+    date_str = datetime.now().strftime("%Y-%m-%d")
+    first_name = _resolve_first_name()
+    full_name = _resolve_teammate_name(DEVICE_ID) or first_name
+    payload = {
+        "action": "batch_register",
+        "first_name": first_name,
+        "teammate_name": full_name,
+        "device_id": DEVICE_ID,
+        "date": date_str,
+        "actual_start_id": int(actual_start_id or 0),
+        "actual_end_id": int(actual_end_id or 0),
+        "saved_count": int(saved_count or 0),
+        "temp_filename": str(temp_filename or ""),
+        "session_code": str(session_code or ""),
+    }
+    cfg = _load_telemetry_config()
+    local_url = (cfg.get("local_fleet_url") or "http://127.0.0.1:8777/api/telemetry").strip()
+    s3_base = local_url.split("/api/telemetry")[0] if "/api/telemetry" in local_url else "http://127.0.0.1:8777"
+    res = _post_json_safe(f"{s3_base}/api/batch/register", payload, timeout=3.5)
+    if isinstance(res, dict) and res.get("ok") and res.get("final_filename"):
+        return int(res.get("batch_num") or 1), str(res["final_filename"]), date_str
+
+    cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
+    if cloud_url.startswith(("http://", "https://")):
+        res2 = _post_json_safe(cloud_url, payload, timeout=5.0)
+        if isinstance(res2, dict) and res2.get("ok") and res2.get("final_filename"):
+            return int(res2.get("batch_num") or 1), str(res2["final_filename"]), date_str
+
+    bnum = _local_next_daily_batch_num(date_str)
+    return bnum, f"S1_{date_str}_Batch{bnum}_{first_name}_{int(saved_count)}rows.xlsx", date_str
+
+def _build_gsheets_tsv_from_df(df):
+    cols = ["Customer ID", "Order Number", "Customer Name", "NRIC", "Product", "Date", "Batch"]
+    for c in cols:
+        if c not in df.columns:
+            df[c] = ""
+    df = df[cols].fillna("")
+    lines = []
+    for row_vals in df.itertuples(index=False):
+        out_cells = []
+        for idx_c, raw_v in enumerate(row_vals[:7]):
+            v = "" if raw_v is None else str(raw_v).strip()
+            if v.lower() == "nan":
+                v = ""
+            if v.endswith(".0") and v[:-2].isdigit():
+                v = v[:-2]
+            if idx_c == 3 and v:
+                digits = re.sub(r"[^0-9]", "", v)
+                if digits and len(digits) < 12:
+                    v = digits.zfill(12)
+                elif len(digits) == 12:
+                    v = digits
+                v = "'" + v
+            elif idx_c in (0, 1) and v and v.isdigit():
+                v = "'" + v
+            out_cells.append(v.replace("\t", " ").replace("\r", " ").replace("\n", " "))
+        lines.append("\t".join(out_cells))
+    return "\n".join(lines), len(lines)
+
+def _compute_s1_totals_and_badges():
+    now_t = time.time()
+    if _totals_cache["data"] is not None and (now_t - _totals_cache["ts"]) < 2.0:
+        return _totals_cache["data"]
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    yest_str = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+    today_rows = 0
+    yest_rows = 0
+    with state_lock:
+        hist_copy = [dict(h) for h in state.get("history", [])]
+    for h in hist_copy:
+        ts = str(h.get("date") or h.get("timestamp") or "")[:10]
+        rc = int(h.get("records_found") or 0)
+        if ts == today_str:
+            today_rows += rc
+        elif ts == yest_str:
+            yest_rows += rc
+
+    s2_sum = _get_json_safe("http://127.0.0.1:8768/api/enrichment_summary", timeout=1.0)
+    unenriched_bal = 0
+    unenriched_batches = 0
+    badge_map = {}
+    if isinstance(s2_sum, dict) and s2_sum.get("ok"):
+        unenriched_bal = int(s2_sum.get("total_unenriched_rows") or 0)
+        unenriched_batches = int(s2_sum.get("batches_with_unenriched") or 0)
+        for b in (s2_sum.get("batches") or []):
+            fn = str(b.get("filename") or "")
+            if fn:
+                badge_map[fn] = {
+                    "status": b.get("status", "UNENRICHED"),
+                    "badge": b.get("badge", "🟠 UNENRICHED"),
+                    "enriched_rows": int(b.get("enriched_rows") or 0),
+                    "total_rows": int(b.get("total_rows") or 0),
+                }
+    res = {
+        "today_total": today_rows,
+        "yesterday_total": yest_rows,
+        "unenriched_balance": unenriched_bal,
+        "unenriched_batches": unenriched_batches,
+        "badge_map": badge_map,
+    }
+    _totals_cache["ts"] = now_t
+    _totals_cache["data"] = res
+    return res
 
 def get_next_excel_run_num():
     max_num = 0
@@ -792,25 +1231,36 @@ def get_next_excel_run_num():
         max_num = max(max_num, len(state.get("history", [])))
     return max_num + 1
 
-def save_to_excel(records, filepath):
-    cols = ["Customer ID", "Order Number", "Customer Name", "NRIC", "Product"]
+def save_to_excel(records, filepath, mirror_desktop=True, batch_date="", batch_label=""):
+    cols = ["Customer ID", "Order Number", "Customer Name", "NRIC", "Product", "Date", "Batch"]
     df = pd.DataFrame(records)
+    d_default = batch_date or datetime.now().strftime("%Y-%m-%d")
     for c in cols:
         if c not in df.columns:
-            df[c] = ""
+            if c == "Date":
+                df[c] = d_default
+            elif c == "Batch":
+                df[c] = batch_label
+            else:
+                df[c] = ""
+    if batch_date:
+        df["Date"] = batch_date
+    if batch_label:
+        df["Batch"] = batch_label
     df = df[cols]
     df.to_excel(filepath, index=False)
-    try:
-        desk_dir = os.path.expanduser("~/Desktop")
-        if not os.path.isdir(desk_dir):
-            od_desk = os.path.expanduser("~/OneDrive/Desktop")
-            if os.path.isdir(od_desk):
-                desk_dir = od_desk
-        if os.path.isdir(desk_dir):
-            desktop_copy = os.path.join(desk_dir, os.path.basename(filepath))
-            df.to_excel(desktop_copy, index=False)
-    except Exception:
-        pass
+    if mirror_desktop:
+        try:
+            desk_dir = os.path.expanduser("~/Desktop")
+            if not os.path.isdir(desk_dir):
+                od_desk = os.path.expanduser("~/OneDrive/Desktop")
+                if os.path.isdir(od_desk):
+                    desk_dir = od_desk
+            if os.path.isdir(desk_dir):
+                desktop_copy = os.path.join(desk_dir, os.path.basename(filepath))
+                df.to_excel(desktop_copy, index=False)
+        except Exception:
+            pass
 
 def sleep_interruptible(seconds):
     end_t = time.time() + seconds
@@ -1038,10 +1488,11 @@ def is_page_crashed(page, crash_event=None):
 
 def extraction_worker(start_num, count):
     end_num = start_num + count - 1
-    timestamp_str = datetime.now().strftime("%Y%m%d")
-    run_num = get_next_excel_run_num()
-    excel_filename = f"S1_{run_num}_{start_num}_to_{end_num}_{timestamp_str}.xlsx"
-    excel_filepath = os.path.join(EXCEL_DIR, excel_filename)
+    timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+    temp_excel_filename = f"S1_running_{start_num}_{timestamp_str}.xlsx"
+    temp_excel_filepath = os.path.join(EXCEL_DIR, temp_excel_filename)
+    excel_filename = temp_excel_filename
+    excel_filepath = temp_excel_filepath
 
     extracted_records = []
     last_completed_num = start_num - 1
@@ -1063,30 +1514,36 @@ def extraction_worker(start_num, count):
     with state_lock:
         state["status_mode"] = ""
         state["status_alert"] = ""
+        state["current_records"] = []
     with _telemetry_lock:
         _last_live_emit[0] = 0.0
         _pending_recent_ids.clear()
     # Report session start WITHOUT planned range_start/range_end so S3 only tracks truly saved IDs
     emit_telemetry("started", "Running", range_label, current=0, total=count, saved=0, current_item=last_current_str, send_telegram=True, session_code=session_code)
 
+
     try:
         if sys.platform == "darwin":
-            caffeinate_proc = subprocess.Popen(["caffeinate", "-i"])
+            caffeinate_proc = subprocess.Popen(["caffeinate", "-dimsu"])
+
 
         with sync_playwright() as p:
+            _launch_headless = False
+            _launch_args = [
+                "--window-position=530,0",
+                "--window-size=910,900",
+                "--disable-blink-features=AutomationControlled",
+                "--disable-save-password-bubble",
+                "--disable-popup-blocking",
+                "--incognito"
+            ]
+            _ctx_kwargs = {"no_viewport": True}
             browser = p.chromium.launch(
-                headless=False,
+                headless=_launch_headless,
                 slow_mo=50,
-                args=[
-                    "--window-position=530,0",
-                    "--window-size=910,900",
-                    "--disable-blink-features=AutomationControlled",
-                    "--disable-save-password-bubble",
-                    "--disable-popup-blocking",
-                    "--incognito"
-                ]
+                args=_launch_args,
             )
-            context = browser.new_context(no_viewport=True)
+            context = browser.new_context(**_ctx_kwargs)
             page = context.new_page()
             page.set_default_timeout(15000)
             try:
@@ -1095,7 +1552,7 @@ def extraction_worker(start_num, count):
                 pass
             page.goto("https://etrust.my.coway.com", wait_until="domcontentloaded", timeout=60000)
 
-            add_log("Waiting for manual login & MFA verification...")
+            add_log("Checking e-Trust dashboard & navigating to Service...")
 
             # Step A: Click 'Service'
             nav_success = False
@@ -1548,10 +2005,14 @@ def extraction_worker(start_num, count):
                     "Order Number": scraped["order_no"],
                     "Customer Name": scraped["cust_name"],
                     "NRIC": scraped["nric"],
-                    "Product": scraped["product"]
+                    "Product": scraped["product"],
+                    "Date": datetime.now().strftime("%Y-%m-%d"),
+                    "Batch": "",
                 }
                 extracted_records.append(rec)
-                save_to_excel(extracted_records, excel_filepath)
+                with state_lock:
+                    state["current_records"] = list(extracted_records)
+                save_to_excel(extracted_records, temp_excel_filepath, mirror_desktop=False)
                 last_extract_ts[0] = time.time()
                 last_saved_customer_id = current_str
                 add_log(f"✅ Saved {current_str} | Order: {scraped['order_no']} | {scraped['cust_name']} | {scraped['nric']} | {scraped['product']}")
@@ -1636,25 +2097,54 @@ def extraction_worker(start_num, count):
                 state["status_alert"] = f"Error stopped batch — saved {len(extracted_records)} rows."
     finally:
         watchdog_stop_event.set()
-        if caffeinate_proc:
-            try:
-                caffeinate_proc.terminate()
-            except Exception:
-                pass
+        final_batch_num = 0
+        final_date_str = datetime.now().strftime("%Y-%m-%d")
         if extracted_records:
-            save_to_excel(extracted_records, excel_filepath)
+            saved_cids = [int(r["Customer ID"]) for r in extracted_records if str(r.get("Customer ID", "")).isdigit()]
+            actual_start_id = min(saved_cids) if saved_cids else start_num
+            actual_end_id = max(saved_cids) if saved_cids else max(start_num, last_completed_num)
+            final_batch_num, excel_filename, final_date_str = _register_global_batch(
+                actual_start_id=actual_start_id,
+                actual_end_id=actual_end_id,
+                saved_count=len(extracted_records),
+                temp_filename=temp_excel_filename,
+                session_code=session_code,
+            )
+            final_batch_label = f"Batch{final_batch_num}"
+            for _r in extracted_records:
+                _r["Date"] = final_date_str
+                _r["Batch"] = final_batch_label
+            excel_filepath = os.path.join(EXCEL_DIR, excel_filename)
+            save_to_excel(extracted_records, excel_filepath, mirror_desktop=True, batch_date=final_date_str, batch_label=final_batch_label)
+            # Clean up temporary working file so Excel_Files stays ultra-clean
+            if temp_excel_filepath != excel_filepath and os.path.exists(temp_excel_filepath):
+                try:
+                    os.remove(temp_excel_filepath)
+                except Exception:
+                    pass
+            with state_lock:
+                state["latest_records"] = list(extracted_records)
+                state["latest_filename"] = excel_filename
+            add_log(f"📦 Registered Global Batch #{final_batch_num}: {excel_filename}")
             # Auto-open Excel immediately when stopped or finished!
             if os.path.exists(excel_filepath):
                 if open_path_os(excel_filepath):
                     add_log(f"[System] Auto-opened Excel file: {excel_filename}")
+        else:
+            if os.path.exists(temp_excel_filepath):
+                try:
+                    os.remove(temp_excel_filepath)
+                except Exception:
+                    pass
         if last_completed_num >= start_num:
-            save_history_record(start_num, last_completed_num, len(extracted_records), excel_filename)
+            save_history_record(start_num, last_completed_num, len(extracted_records), excel_filename, batch_num=final_batch_num, date_str=final_date_str)
         with state_lock:
             if state["stop_requested"] and run_outcome not in ("error", "crashed", "stalled"):
                 run_outcome = "paused"
             state["is_running"] = False
             state["is_paused"] = False
             state["stop_requested"] = False
+            state["current_records"] = []
         rem_ids = flush_pending_recent_ids()
         if run_outcome == "crashed":
             emit_telemetry(
@@ -1699,6 +2189,11 @@ def extraction_worker(start_num, count):
                 last_extracted_id=last_saved_customer_id,
                 send_telegram=True, session_code=session_code, recent_ids=rem_ids,
             )
+        if caffeinate_proc:
+            try:
+                caffeinate_proc.terminate()
+            except Exception:
+                pass
         if not bell_already_rung:
             play_ding()
         add_log("[System] Ready for next session.")
@@ -2201,6 +2696,46 @@ HTML_PAGE = """<!DOCTYPE html>
     color: #f97316;
     box-shadow: 0 0 10px rgba(249, 115, 22, 0.8);
   }
+  .totals-strip {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .total-chip {
+    background: rgba(15, 23, 42, 0.56);
+    border: 1px solid rgba(56, 189, 248, 0.22);
+    border-radius: 11px;
+    padding: 8px 10px;
+  }
+  .total-chip.warn-chip { border-color: rgba(249, 115, 22, 0.36); background: rgba(249, 115, 22, 0.09); }
+  .total-k { font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--dim); margin-bottom: 2px; }
+  .total-v { font-size: 14px; font-weight: 800; color: #e2e8f0; font-variant-numeric: tabular-nums; }
+  .total-v.cyan { color: #38bdf8; }
+  .total-v.amber { color: #fb923c; }
+  .btn-sheets {
+    width: 100%;
+    margin-top: 8px;
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.22), rgba(6, 182, 212, 0.22));
+    border: 1px solid rgba(52, 211, 153, 0.42);
+    color: #a7f3d0;
+    font-weight: 700;
+  }
+  .btn-sheets:hover { filter: brightness(1.12); transform: translateY(-1px); }
+  .btn-sheets.copied { background: rgba(16, 185, 129, 0.35); color: #ecfdf5; border-color: #34d399; }
+  .ebadge {
+    display: inline-block;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 999px;
+    margin-left: 5px;
+    vertical-align: middle;
+  }
+  .eb-unenriched { background: rgba(249, 115, 22, 0.16); color: #fdba74; border: 1px solid rgba(249, 115, 22, 0.4); }
+  .eb-partial { background: rgba(234, 179, 8, 0.16); color: #fde047; border: 1px solid rgba(234, 179, 8, 0.4); }
+  .eb-enriched { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.4); }
+  .hist-actions { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
 
   /* Metrics & GPU-Accelerated Gradient Progress Bar */
   .metrics-row {
@@ -2645,9 +3180,38 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
   </section>
 
+  <section class="card stagger" id="chromiumSetupCard" style="--i:1.5; display:none; border-color:rgba(34,211,238,0.42); background:rgba(8,30,52,0.72);">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;">
+      <div style="font-size:12px;font-weight:700;color:#7dd3fc;">⚙️ First-Time Browser Engine Setup</div>
+      <span id="chromiumPctBadge" style="font-family:ui-monospace,monospace;font-size:11px;font-weight:700;color:#e0f2fe;">0%</span>
+    </div>
+    <div id="chromiumMsgText" style="font-size:11.5px;color:#cbd5e1;margin-bottom:8px;">Downloading Playwright Chromium automatically (zero Terminal needed)...</div>
+    <div style="width:100%;height:7px;background:rgba(15,23,42,0.85);border-radius:999px;overflow:hidden;border:1px solid rgba(56,189,248,0.22);">
+      <div id="chromiumProgFill" style="height:100%;width:5%;background:linear-gradient(90deg,#06b6d4,#38bdf8);transition:width 0.35s ease;"></div>
+    </div>
+    <div id="chromiumErrRow" style="display:none;margin-top:8px;align-items:center;justify-content:space-between;gap:8px;">
+      <span id="chromiumErrText" style="font-size:11px;color:#fda4af;"></span>
+      <button class="btn btn-outline" style="padding:4px 10px;font-size:11px;" onclick="retryChromiumSetup()">Retry Download</button>
+    </div>
+  </section>
+
   <section class="card stagger" style="--i:2">
     <div class="card-head">
       <div class="card-title">Extraction Session</div>
+    </div>
+    <div class="totals-strip">
+      <div class="total-chip">
+        <div class="total-k">Today's Total</div>
+        <div class="total-v cyan"><span id="tToday">0</span> rows</div>
+      </div>
+      <div class="total-chip">
+        <div class="total-k">Yesterday</div>
+        <div class="total-v"><span id="tYest">0</span> rows</div>
+      </div>
+      <div class="total-chip warn-chip">
+        <div class="total-k">Unenriched Balance</div>
+        <div class="total-v amber"><span id="tUnenriched">0</span> left</div>
+      </div>
     </div>
     <div id="suggestionBox" class="suggestion-banner" onclick="applySuggestion()">
       <span id="suggestionText">Loading last session...</span>
@@ -2665,6 +3229,7 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
     <button id="startBtn" class="btn btn-primary" onclick="startExtraction()">Start Extraction</button>
     <button id="stopBtn" class="btn btn-stop" style="display:none;" onclick="stopExtraction()">Stop Extraction &amp; Save Excel</button>
+    <button id="copyGSheetsBtn" class="btn btn-sheets" onclick="copyForGoogleSheets('', this)">📋 Copy for Google Sheets</button>
   </section>
 
   <section class="card stagger" style="--i:3">
@@ -3024,6 +3589,55 @@ function syncLogs(logs) {
   }
 }
 
+async function copyForGoogleSheets(filename = '', btnEl = null) {
+  try {
+    const q = filename ? ('?file=' + encodeURIComponent(filename)) : '';
+    const res = await fetch('/api/copy_gsheets' + q);
+    const out = await res.json();
+    if (!res.ok || !out.ok) {
+      showToast(out.error || 'No extracted rows available to copy yet.', 'warn', 2800);
+      return;
+    }
+    let copied = false;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(out.tsv);
+        copied = true;
+      }
+    } catch (e) {}
+    if (!copied) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = out.tsv;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand('copy');
+        ta.remove();
+      } catch (e2) {}
+    }
+    if (copied) {
+      showToast(`Copied ${out.count} rows for Google Sheets (${out.filename || 'Latest'}) ✓`, 'success', 3200);
+      if (btnEl) {
+        const orig = btnEl.dataset.origLabel || btnEl.textContent;
+        btnEl.dataset.origLabel = orig;
+        btnEl.textContent = `Copied ${out.count} ✓`;
+        btnEl.classList.add('copied');
+        clearTimeout(btnEl._copyT);
+        btnEl._copyT = setTimeout(() => {
+          btnEl.textContent = orig;
+          btnEl.classList.remove('copied');
+        }, 1800);
+      }
+    } else {
+      showToast('Clipboard blocked by browser.', 'error', 2800);
+    }
+  } catch (e) {
+    showToast('Could not copy rows for Google Sheets.', 'error', 2800);
+  }
+}
+
 function renderHistory(hist) {
   const box = document.getElementById('historyBox');
   const countEl = document.getElementById('histCount');
@@ -3039,16 +3653,27 @@ function renderHistory(hist) {
     return;
   }
   box.innerHTML = list.map((item, idx) => {
-    const fileBtn = item.filename
-      ? `<button class="link-btn" onclick="openExcel('${encodeURIComponent(item.filename)}')">Open Excel</button>`
+    const st = String(item.enrich_status || 'UNENRICHED').toUpperCase();
+    const bCls = st === 'ENRICHED' ? 'eb-enriched' : (st === 'PARTIAL' ? 'eb-partial' : 'eb-unenriched');
+    const badgeHtml = item.filename
+      ? `<span class="ebadge ${bCls}">${escapeHtml(item.enrich_badge || '🟠 UNENRICHED')}</span>`
+      : '';
+    const titleLine = item.filename
+      ? `${escapeHtml(item.filename)}`
+      : `${item.start_id} &rarr; ${item.end_id}`;
+    const actionBtns = item.filename
+      ? `<div class="hist-actions">
+           <button class="link-btn" onclick="copyForGoogleSheets('${escapeHtml(item.filename)}', this)" title="Copy headerless TSV for Google Sheets">📋 Copy</button>
+           <button class="link-btn" onclick="openExcel('${encodeURIComponent(item.filename)}')">Open</button>
+         </div>`
       : '<span style="color:var(--dim);font-size:11px;">0 saved</span>';
     return `
       <div class="history-item" style="--row-i:${Math.min(idx, 10)}">
-        <div>
-          <div class="history-range">${item.start_id} &rarr; ${item.end_id}</div>
-          <div class="history-sub">${escapeHtml(item.timestamp)} &bull; ${item.records_found} saved</div>
+        <div style="min-width:0;">
+          <div class="history-range" style="word-break:break-all;">${titleLine}${badgeHtml}</div>
+          <div class="history-sub">${escapeHtml(item.timestamp)} &bull; ${item.start_id} &rarr; ${item.end_id} &bull; ${item.records_found} saved</div>
         </div>
-        <div>${fileBtn}</div>
+        ${actionBtns}
       </div>
     `;
   }).join('');
@@ -3089,6 +3714,14 @@ async function fetchStatus() {
     }
 
     lastId = data.last_id || 0;
+    if (data.totals) {
+      const tEl1 = document.getElementById('tToday');
+      const tEl2 = document.getElementById('tYest');
+      const tEl3 = document.getElementById('tUnenriched');
+      if (tEl1) tEl1.textContent = String(data.totals.today_total || 0);
+      if (tEl2) tEl2.textContent = String(data.totals.yesterday_total || 0);
+      if (tEl3) tEl3.textContent = String(data.totals.unenriched_balance || 0);
+    }
     if (data.progress) {
       const p = data.progress;
       animateCounter('checked', 'mChecked', p.current || 0, 0);
@@ -3105,6 +3738,27 @@ async function fetchStatus() {
     updateLiveStatusPill(data);
     updateSuggestionBanner(true);
 
+    const cs = data.chromium_setup || { ready: true };
+    const csCard = document.getElementById('chromiumSetupCard');
+    if (csCard) {
+      if (cs.ready) {
+        csCard.style.display = 'none';
+      } else {
+        csCard.style.display = 'block';
+        const pct = Math.max(5, Math.min(100, Number(cs.percent || 0)));
+        document.getElementById('chromiumPctBadge').textContent = cs.installing ? `${pct}%` : 'Action Needed';
+        document.getElementById('chromiumMsgText').textContent = cs.message || 'Downloading browser engine...';
+        document.getElementById('chromiumProgFill').style.width = `${pct}%`;
+        const errRow = document.getElementById('chromiumErrRow');
+        if (cs.error && !cs.installing) {
+          errRow.style.display = 'flex';
+          document.getElementById('chromiumErrText').textContent = cs.error;
+        } else {
+          errRow.style.display = 'none';
+        }
+      }
+    }
+
     const startBtn = document.getElementById('startBtn');
     const stopBtn = document.getElementById('stopBtn');
     if (data.is_running) {
@@ -3117,11 +3771,20 @@ async function fetchStatus() {
       stopBtn.disabled = false;
       stopBtn.textContent = 'Stop Extraction & Save Excel';
       startBtn.style.display = 'inline-flex';
-      startBtn.disabled = !data.license.valid;
+      startBtn.disabled = !data.license.valid || !cs.ready;
+      startBtn.textContent = cs.ready ? 'Start Extraction' : 'Setting up Browser Engine...';
     }
 
     syncLogs(data.logs || []);
     renderHistory(data.history || []);
+  } catch (e) {}
+}
+
+async function retryChromiumSetup() {
+  try {
+    await fetch('/api/install_chromium', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    showToast('Retrying automatic browser engine download...', 'info', 2800);
+    fetchStatus();
   } catch (e) {}
 }
 
@@ -3263,8 +3926,10 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
         elif parsed.path == "/logo.png":
-            cands = [os.path.join(BASE_DIR, x) for x in os.listdir(BASE_DIR) if x.lower().startswith("logo")]
-            lp = os.path.join(BASE_DIR, "logo_clean.png") if os.path.exists(os.path.join(BASE_DIR, "logo_clean.png")) else (cands[0] if cands else "")
+            lp = _resource_path("logo_clean.png")
+            if not os.path.exists(lp) and os.path.isdir(BASE_DIR):
+                cands = [os.path.join(BASE_DIR, x) for x in os.listdir(BASE_DIR) if x.lower().startswith("logo")]
+                lp = cands[0] if cands else ""
             if os.path.exists(lp):
                 with open(lp, "rb") as f:
                     raw = f.read()
@@ -3275,7 +3940,61 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(raw)
             else:
                 self.send_error(404)
+        elif parsed.path == "/api/copy_gsheets":
+            qs = urllib.parse.parse_qs(parsed.query)
+            req_file = os.path.basename((qs.get("file", [""])[0] or "").strip())
+            target_df = None
+            used_name = req_file
+            if req_file:
+                fp = os.path.join(EXCEL_DIR, req_file)
+                if os.path.isfile(fp):
+                    target_df = pd.read_excel(fp, dtype=str).fillna("")
+            else:
+                with state_lock:
+                    cur_recs = list(state.get("current_records") or [])
+                    lat_recs = list(state.get("latest_records") or [])
+                    lat_fn = str(state.get("latest_filename") or "")
+                if cur_recs:
+                    target_df = pd.DataFrame(cur_recs)
+                    used_name = "Active Run"
+                elif lat_recs:
+                    target_df = pd.DataFrame(lat_recs)
+                    used_name = lat_fn or "Latest Batch"
+                elif os.path.isdir(EXCEL_DIR):
+                    cands = sorted(
+                        [fn for fn in os.listdir(EXCEL_DIR) if fn.endswith(".xlsx") and not fn.startswith("~$") and not fn.startswith("S1_running_")],
+                        key=lambda x: os.path.getmtime(os.path.join(EXCEL_DIR, x)),
+                        reverse=True,
+                    )
+                    if cands:
+                        used_name = cands[0]
+                        target_df = pd.read_excel(os.path.join(EXCEL_DIR, cands[0]), dtype=str).fillna("")
+            if target_df is None or len(target_df) == 0:
+                self._send_json({"ok": False, "error": "No extracted rows available yet."}, 404)
+                return
+            tsv_txt, row_cnt = _build_gsheets_tsv_from_df(target_df)
+            self._send_json({"ok": True, "tsv": tsv_txt, "count": row_cnt, "filename": used_name})
+        elif parsed.path == "/health":
+            self._send_json({
+                "ok": True,
+                "app": "S1",
+                "port": PORT,
+                "is_running": state["is_running"],
+            })
         elif parsed.path == "/api/status":
+            totals_info = _compute_s1_totals_and_badges()
+            bmap = totals_info.get("badge_map") or {}
+            enriched_hist = []
+            for h in list(state["history"]):
+                hc = dict(h)
+                fn = str(hc.get("filename") or "")
+                if fn and fn in bmap:
+                    hc["enrich_status"] = bmap[fn]["status"]
+                    hc["enrich_badge"] = bmap[fn]["badge"]
+                elif fn:
+                    hc["enrich_status"] = "UNENRICHED"
+                    hc["enrich_badge"] = "🟠 UNENRICHED"
+                enriched_hist.append(hc)
             self._send_json({
                 "is_running": state["is_running"],
                 "is_paused": state["is_paused"],
@@ -3284,9 +4003,17 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "status_alert": state.get("status_alert", ""),
                 "logs": list(state["logs"]),
                 "last_id": state["last_id"],
-                "history": list(state["history"]),
+                "history": enriched_hist,
+                "totals": {
+                    "today_total": totals_info["today_total"],
+                    "yesterday_total": totals_info["yesterday_total"],
+                    "unenriched_balance": totals_info["unenriched_balance"],
+                    "unenriched_batches": totals_info["unenriched_batches"],
+                },
                 "progress": dict(state["progress"]),
                 "license": verify_license(),
+                "chromium_setup": dict(chromium_setup_state),
+                "is_frozen": _IS_FROZEN,
                 "version": _load_version_info().get("version", "1.0.0"),
             })
         elif parsed.path == "/api/check_update":
@@ -3333,20 +4060,95 @@ class RequestHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
             self._send_json(res)
+        elif self.path == "/api/install_chromium":
+            _ensure_playwright_chromium_async()
+            self._send_json({"ok": True, "chromium_setup": dict(chromium_setup_state)})
         elif self.path == "/api/apply_update":
             res = apply_engine_update(body.get("download_url", ""), body.get("version", ""))
             self._send_json(res, 200 if res.get("ok") else 400)
         else:
             self.send_error(404)
 
-if __name__ == "__main__":
+def _is_port_listening_local(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.35)
     try:
-        if sys.platform == "darwin":
-            subprocess.run(f"lsof -ti:{PORT} | xargs kill -9 2>/dev/null", shell=True)
-            time.sleep(0.35)
+        return s.connect_ex(("127.0.0.1", int(port))) == 0
+    finally:
+        s.close()
+
+def _open_standalone_ui_window(port):
+    url = f"http://127.0.0.1:{port}"
+    prof = os.path.join(BASE_DIR, ".app_ui_profile")
+    try:
+        os.makedirs(prof, exist_ok=True)
     except Exception:
         pass
+    try:
+        if sys.platform == "darwin":
+            for bpath in (
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            ):
+                if os.path.exists(bpath):
+                    subprocess.Popen(
+                        [bpath, f"--app={url}", f"--user-data-dir={prof}", "--window-size=540,790", "--window-position=40,40", "--no-first-run"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    return
+            subprocess.Popen(["open", url])
+            return
+        elif sys.platform.startswith("win"):
+            pf86 = os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")
+            pf = os.environ.get("PROGRAMFILES", r"C:\Program Files")
+            lad = os.environ.get("LOCALAPPDATA", "")
+            for bpath in (
+                os.path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+                os.path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+                os.path.join(lad, "Microsoft", "Edge", "Application", "msedge.exe"),
+                os.path.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+                os.path.join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+                os.path.join(lad, "Google", "Chrome", "Application", "chrome.exe"),
+            ):
+                if bpath and os.path.exists(bpath):
+                    subprocess.Popen(
+                        [bpath, f"--app={url}", f"--user-data-dir={prof}", "--window-size=540,800", "--window-position=40,30", "--no-first-run", "--no-default-browser-check"],
+                        creationflags=0x08000000,
+                    )
+                    return
+            webbrowser.open(url)
+            return
+        webbrowser.open(url)
+    except Exception:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+
+def run_app():
+    _seed_frozen_defaults()
+    _ensure_playwright_chromium_async()
+    if _IS_FROZEN:
+        if _is_port_listening_local(PORT):
+            _open_standalone_ui_window(PORT)
+            return
+    else:
+        try:
+            if sys.platform == "darwin":
+                subprocess.run(f"lsof -ti:{PORT} | xargs kill -9 2>/dev/null", shell=True)
+                time.sleep(0.35)
+        except Exception:
+            pass
     server = ThreadedHTTPServer(("127.0.0.1", PORT), RequestHandler)
     _active_http_server[0] = server
     print(f"Server running on http://127.0.0.1:{PORT}", flush=True)
+    if _IS_FROZEN:
+        def _launch_ui():
+            time.sleep(0.45)
+            _open_standalone_ui_window(PORT)
+        threading.Thread(target=_launch_ui, daemon=True).start()
     server.serve_forever()
+
+if __name__ == "__main__":
+    run_app()

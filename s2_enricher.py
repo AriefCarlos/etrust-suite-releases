@@ -8,6 +8,11 @@ import time
 import json
 import uuid
 import hmac
+import socket
+import shutil
+import zipfile
+import tempfile
+import webbrowser
 import html as _html
 import hashlib
 import traceback
@@ -25,15 +30,65 @@ import pandas as pd
 from playwright.sync_api import sync_playwright
 
 PORT = 8768
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+_IS_FROZEN = bool(getattr(sys, "frozen", False))
+BUNDLE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+BASE_DIR = (os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "ETrust_Suite", "ETrust_Enricher_S2") if sys.platform.startswith("win") else os.path.expanduser("~/ETrust_Suite/ETrust_Enricher_S2")) if _IS_FROZEN else os.path.dirname(os.path.abspath(__file__))
 EXCEL_DIR = os.path.join(BASE_DIR, "Excel_Files")
-S1_EXCEL_DIR = os.path.abspath(os.path.join(BASE_DIR, "..", "ETrust_Extractor_S1", "Excel_Files")) if os.path.isdir(os.path.abspath(os.path.join(BASE_DIR, "..", "ETrust_Extractor_S1", "Excel_Files"))) else os.path.expanduser("~/Desktop/ETrust_Data/Excel_Files")
+S1_EXCEL_DIR = os.path.abspath(os.path.join(BASE_DIR, "..", "ETrust_Extractor_S1", "Excel_Files")) if (_IS_FROZEN or os.path.isdir(os.path.abspath(os.path.join(BASE_DIR, "..", "ETrust_Extractor_S1", "Excel_Files")))) else os.path.expanduser("~/Desktop/ETrust_Data/Excel_Files")
 DESKTOP_DIR = os.path.expanduser("~/Desktop")
 LICENSE_FILE = os.path.join(BASE_DIR, "license.txt")
 ADMIN_HISTORY_FILE = os.path.expanduser("~/Desktop/ETrust_Admin_Key_Gen/key_history.json")
 COUNTER_FILE = os.path.join(BASE_DIR, "session_counter.json")
+ENRICHMENT_LEDGER_FILE = os.path.join(BASE_DIR, "enrichment_state.json")
+S1_ROWS_CACHE_FILE = os.path.join(BASE_DIR, "s1_rows_cache.json")
 VERSION_FILE = os.path.join(BASE_DIR, "version.json")
 BACKUPS_DIR = os.path.join(BASE_DIR, "BACKUPS")
+
+def _resource_path(filename):
+    for d in (BUNDLE_DIR, BASE_DIR):
+        cand = os.path.join(d, filename)
+        if os.path.exists(cand):
+            return cand
+    return os.path.join(BASE_DIR, filename)
+
+def _seed_frozen_defaults():
+    os.makedirs(BASE_DIR, exist_ok=True)
+    os.makedirs(EXCEL_DIR, exist_ok=True)
+    if not _IS_FROZEN:
+        return
+    b_tel = os.path.join(BUNDLE_DIR, "telemetry_config.json")
+    u_tel = os.path.join(BASE_DIR, "telemetry_config.json")
+    if os.path.isfile(b_tel) and not os.path.isfile(u_tel):
+        try:
+            shutil.copy2(b_tel, u_tel)
+        except Exception:
+            pass
+    b_ver = os.path.join(BUNDLE_DIR, "version.json")
+    if os.path.isfile(b_ver):
+        try:
+            with open(b_ver, "r", encoding="utf-8") as f:
+                bv = json.load(f)
+            need_copy = not os.path.isfile(VERSION_FILE)
+            if not need_copy:
+                with open(VERSION_FILE, "r", encoding="utf-8") as f:
+                    uv = json.load(f)
+                def _sv(v):
+                    return tuple(int(re.sub(r"[^0-9]", "", p) or 0) for p in str(v or "0.0.0").split(".")[:3])
+                if _sv(bv.get("version")) > _sv(uv.get("version")):
+                    need_copy = True
+            if need_copy:
+                shutil.copy2(b_ver, VERSION_FILE)
+        except Exception:
+            pass
+
+chromium_setup_lock = threading.Lock()
+chromium_setup_state = {
+    "ready": False,
+    "installing": False,
+    "percent": 0,
+    "message": "Checking browser engine...",
+    "error": "",
+}
 
 MASTER_OWNER_ID = ""
 OWNER_WHITELIST = set()
@@ -55,15 +110,28 @@ state = {
     "display_filename": None,
     "current_output_file": None,
     "current_df": None,
+    "queued_df": None,
+    "queued_label": "",
+    "queued_filenames": [],
     "latest_df": None,
     "latest_output_file": None
 }
 state_lock = threading.Lock()
+ledger_lock = threading.RLock()
+_s1_cache_lock = threading.Lock()
+_s1_rows_cache = {}
+_s1_cache_ready = [False]
+_s1_cache_dirty = [False]
+_s1_cache_flush_scheduled = [False]
+_enrichment_ledger_cache = [None]
+_enrichment_ledger_mtime = [None]
+_enriched_keys_cache = [set()]
 _telemetry_lock = threading.Lock()
 _last_live_emit = [0.0]
 _last_cmd_poll = [0.0]
 _pending_recent_ids = []
 STALL_WATCHDOG_SEC = 120.0
+
 
 def add_log(msg):
     timestamp = datetime.now().strftime("%H:%M:%S")
@@ -114,6 +182,108 @@ def _parse_semver(ver_str):
         parts.append(0)
     return tuple(parts[:3])
 
+def _is_playwright_chromium_installed():
+    """Fast check (<5ms) whether Playwright Chromium is already installed on this Mac or Windows laptop."""
+    roots = []
+    env_p = (os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or "").strip()
+    if env_p and env_p != "0":
+        roots.append(env_p)
+    if sys.platform == "darwin":
+        roots.append(os.path.expanduser("~/Library/Caches/ms-playwright"))
+    elif sys.platform.startswith("win"):
+        lad = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
+        roots.append(os.path.join(lad, "ms-playwright"))
+    else:
+        roots.append(os.path.expanduser("~/.cache/ms-playwright"))
+    for r in roots:
+        if not r or not os.path.isdir(r):
+            continue
+        try:
+            for entry in os.listdir(r):
+                if not entry.startswith("chromium-"):
+                    continue
+                sub = os.path.join(r, entry)
+                if not os.path.isdir(sub):
+                    continue
+                for rel in (
+                    os.path.join("chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium"),
+                    os.path.join("chrome-mac-arm64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
+                    os.path.join("chrome-mac-x64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
+                    os.path.join("chrome-win", "chrome.exe"),
+                    os.path.join("chrome-win64", "chrome.exe"),
+                    os.path.join("chrome-linux", "chrome"),
+                ):
+                    if os.path.isfile(os.path.join(sub, rel)):
+                        return True
+        except Exception:
+            pass
+    return False
+
+def _install_playwright_chromium_worker():
+    """Zero-Terminal automatic Playwright Chromium downloader using Playwright's bundled Node driver."""
+    with chromium_setup_lock:
+        if chromium_setup_state["installing"]:
+            return
+        if _is_playwright_chromium_installed():
+            chromium_setup_state.update({"ready": True, "installing": False, "percent": 100, "message": "Browser engine ready", "error": ""})
+            return
+        chromium_setup_state.update({
+            "ready": False,
+            "installing": True,
+            "percent": 5,
+            "message": "First-time setup: Downloading browser engine (~150 MB)...",
+            "error": "",
+        })
+    try:
+        from playwright._impl._driver import compute_driver_executable, get_driver_env
+        driver_exec, driver_cli = compute_driver_executable()
+        cmd = [str(driver_exec), str(driver_cli), "install", "chromium"]
+        env = get_driver_env()
+        kw = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "bufsize": 1,
+            "env": env,
+        }
+        if sys.platform.startswith("win"):
+            kw["creationflags"] = 0x08000000
+        proc = subprocess.Popen(cmd, **kw)
+        last_line = ""
+        if proc.stdout:
+            for raw_ln in proc.stdout:
+                ln = (raw_ln or "").strip()
+                if not ln:
+                    continue
+                last_line = ln
+                m_pct = re.search(r"(\d{1,3})%", ln)
+                with chromium_setup_lock:
+                    if m_pct:
+                        p_val = max(5, min(99, int(m_pct.group(1))))
+                        chromium_setup_state["percent"] = p_val
+                        chromium_setup_state["message"] = f"First-time setup: Downloading browser engine ({p_val}%)..."
+                    elif "downloading" in ln.lower():
+                        chromium_setup_state["message"] = "First-time setup: Downloading Chromium browser engine..."
+        rc = proc.wait()
+        if rc == 0 or _is_playwright_chromium_installed():
+            with chromium_setup_lock:
+                chromium_setup_state.update({"ready": True, "installing": False, "percent": 100, "message": "Browser engine ready!", "error": ""})
+            add_log("✅ First-time setup complete: Browser engine installed automatically.")
+        else:
+            err_msg = last_line or f"Installer exited with code {rc}"
+            with chromium_setup_lock:
+                chromium_setup_state.update({"ready": False, "installing": False, "percent": 0, "message": "Browser setup needs retry", "error": err_msg[:220]})
+    except Exception as e:
+        with chromium_setup_lock:
+            chromium_setup_state.update({"ready": False, "installing": False, "percent": 0, "message": "Browser setup needs retry", "error": str(e)[:220]})
+
+def _ensure_playwright_chromium_async():
+    if _is_playwright_chromium_installed():
+        with chromium_setup_lock:
+            chromium_setup_state.update({"ready": True, "installing": False, "percent": 100, "message": "Browser engine ready", "error": ""})
+        return
+    threading.Thread(target=_install_playwright_chromium_worker, daemon=True).start()
+
 def check_for_update():
     info = _load_version_info()
     cur_ver = info["version"]
@@ -137,22 +307,31 @@ def check_for_update():
             return {"ok": False, "error": "Invalid update manifest format."}
         s2_obj = manifest.get("s2") if isinstance(manifest.get("s2"), dict) else {}
         latest = str(s2_obj.get("version") or manifest.get("s2_version") or manifest.get("version") or manifest.get("tag_name") or cur_ver).strip().lstrip("vV")
-        dl_url = str(s2_obj.get("url") or manifest.get("s2_url") or manifest.get("download_url") or "").strip()
-        if not dl_url and isinstance(manifest.get("assets"), list):
-            for asset in manifest["assets"]:
-                aname = str(asset.get("name") or "").lower()
-                if aname.endswith(".py") and ("enricher" in aname or "s2" in aname):
-                    dl_url = str(asset.get("browser_download_url") or "").strip()
-                    break
+        rel_url = str(manifest.get("release_url") or "https://github.com/AriefCarlos/etrust-suite-releases/releases/latest").strip()
+        if _IS_FROZEN:
+            if sys.platform.startswith("win"):
+                dl_url = str(s2_obj.get("win_zip_url") or manifest.get("s2_win_zip_url") or rel_url).strip()
+            else:
+                dl_url = str(s2_obj.get("mac_zip_url") or manifest.get("s2_mac_zip_url") or rel_url).strip()
+        else:
+            dl_url = str(s2_obj.get("url") or manifest.get("s2_url") or manifest.get("download_url") or "").strip()
+            if not dl_url and isinstance(manifest.get("assets"), list):
+                for asset in manifest["assets"]:
+                    aname = str(asset.get("name") or "").lower()
+                    if aname.endswith(".py") and ("enricher" in aname or "s2" in aname):
+                        dl_url = str(asset.get("browser_download_url") or "").strip()
+                        break
         notes = str(manifest.get("notes") or manifest.get("body") or "").strip()
         avail = _parse_semver(latest) > _parse_semver(cur_ver) and bool(dl_url)
         return {
             "ok": True,
             "configured": True,
+            "is_frozen": _IS_FROZEN,
             "current_version": cur_ver,
             "latest_version": latest,
             "update_available": avail,
             "download_url": dl_url,
+            "release_url": rel_url,
             "notes": notes,
             "message": f"Update v{latest} available!" if avail else f"You are up to date (v{cur_ver}).",
         }
@@ -165,6 +344,111 @@ def check_for_update():
         }
 
 _active_http_server = [None]
+
+def _apply_frozen_binary_update(dl_url, target_ver, info):
+    """Self-update compiled Windows .exe or macOS .app from a release .zip while preserving user data."""
+    if not dl_url.lower().endswith(".zip"):
+        try:
+            webbrowser.open(dl_url)
+        except Exception:
+            pass
+        return {"ok": True, "version": target_ver or info["version"], "message": f"Opened download page for v{target_ver}."}
+    try:
+        req = urllib.request.Request(dl_url, headers={"User-Agent": "ETrust-S2-Updater/1.0"}, method="GET")
+        with urllib.request.urlopen(req, timeout=60.0) as resp:
+            zip_bytes = resp.read()
+    except Exception as e:
+        rel_fallback = "https://github.com/AriefCarlos/etrust-suite-releases/releases/latest"
+        try:
+            webbrowser.open(rel_fallback)
+        except Exception:
+            pass
+        return {"ok": False, "error": f"Could not download compiled update package ({e}). Opened Releases page instead."}
+
+    tmp_dir = tempfile.mkdtemp(prefix="etrust_s2_upd_")
+    zip_path = os.path.join(tmp_dir, "update.zip")
+    with open(zip_path, "wb") as f:
+        f.write(zip_bytes)
+
+    if sys.platform.startswith("win"):
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            exe_member = next((n for n in zf.namelist() if n.lower().endswith("etrust_s2_enricher.exe")), None)
+            if not exe_member:
+                return {"ok": False, "error": "Downloaded zip did not contain ETrust_S2_Enricher.exe."}
+            new_exe = os.path.join(tmp_dir, "ETrust_S2_Enricher.exe")
+            with zf.open(exe_member) as src, open(new_exe, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+        cur_exe = os.path.abspath(sys.executable)
+        bat_path = os.path.join(tmp_dir, "apply_s2_update.bat")
+        with open(bat_path, "w", encoding="utf-8") as bf:
+            bf.write(
+                "@echo off\r\n"
+                "timeout /t 2 /nobreak >nul\r\n"
+                f'move /Y "{new_exe}" "{cur_exe}" >nul\r\n'
+                f'start "" "{cur_exe}"\r\n'
+                'del "%~f0"\r\n'
+            )
+        if target_ver:
+            info["version"] = target_ver
+            with open(VERSION_FILE, "w", encoding="utf-8") as vf:
+                json.dump(info, vf, indent=2)
+        def _win_restart():
+            time.sleep(0.8)
+            try:
+                if _active_http_server[0] is not None:
+                    _active_http_server[0].server_close()
+            except Exception:
+                pass
+            subprocess.Popen(["cmd", "/c", bat_path], creationflags=0x08000000)
+            os._exit(0)
+        threading.Thread(target=_win_restart, daemon=True).start()
+        return {"ok": True, "version": target_ver or info["version"], "message": f"Updating ETrust_S2_Enricher.exe to v{target_ver}..."}
+
+    ext_dir = os.path.join(tmp_dir, "extracted")
+    os.makedirs(ext_dir, exist_ok=True)
+    subprocess.run(["ditto", "-x", "-k", zip_path, ext_dir], check=True)
+    new_app = ""
+    for root_d, dirs, _ in os.walk(ext_dir):
+        for d in dirs:
+            if d == "ETrust_S2_Enricher.app":
+                new_app = os.path.join(root_d, d)
+                break
+        if new_app:
+            break
+    if not new_app:
+        return {"ok": False, "error": "Downloaded Mac zip did not contain ETrust_S2_Enricher.app."}
+    cur_app = os.path.abspath(sys.executable)
+    while cur_app != "/" and not cur_app.endswith(".app"):
+        cur_app = os.path.dirname(cur_app)
+    if not cur_app.endswith(".app"):
+        return {"ok": False, "error": "Could not locate active .app bundle path."}
+    sh_path = os.path.join(tmp_dir, "apply_s2_update.sh")
+    with open(sh_path, "w", encoding="utf-8") as sf:
+        sf.write(
+            "#!/bin/bash\n"
+            "sleep 1.5\n"
+            f'rm -rf "{cur_app}"\n'
+            f'mv "{new_app}" "{cur_app}"\n'
+            f'xattr -cr "{cur_app}" 2>/dev/null || true\n'
+            f'open "{cur_app}"\n'
+            f'rm -rf "{tmp_dir}"\n'
+        )
+    os.chmod(sh_path, 0o755)
+    if target_ver:
+        info["version"] = target_ver
+        with open(VERSION_FILE, "w", encoding="utf-8") as vf:
+            json.dump(info, vf, indent=2)
+    def _mac_restart():
+        time.sleep(0.8)
+        try:
+            if _active_http_server[0] is not None:
+                _active_http_server[0].server_close()
+        except Exception:
+            pass
+        subprocess.Popen(["/bin/bash", sh_path], start_new_session=True)
+        os._exit(0)
+    threading.Thread(target=_mac_restart, daemon=True).start()
+    return {"ok": True, "version": target_ver or info["version"], "message": f"Updating ETrust_S2_Enricher.app to v{target_ver}..."}
 
 def apply_engine_update(download_url="", new_version=""):
     with state_lock:
@@ -183,6 +467,8 @@ def apply_engine_update(download_url="", new_version=""):
         target_ver = target_ver or chk.get("latest_version") or info["version"]
     if not (dl_url.startswith("https://") or dl_url.startswith("http://")):
         return {"ok": False, "error": "Invalid update download URL."}
+    if _IS_FROZEN:
+        return _apply_frozen_binary_update(dl_url, target_ver, info)
     try:
         req = urllib.request.Request(dl_url, headers={"User-Agent": "ETrust-S2-Updater/1.0"}, method="GET")
         with urllib.request.urlopen(req, timeout=15.0) as resp:
@@ -358,7 +644,7 @@ def _format_telegram_html(payload):
     lines.append(f"🕒 <i>{_html.escape(payload.get('timestamp', ''))}</i>")
     return "\n".join(lines)
 
-def emit_telemetry(event, status, target_label, current=0, total=0, saved=0, current_item="", error_trace="", send_telegram=True, session_code="", recent_ids=None):
+def emit_telemetry(event, status, target_label, current=0, total=0, saved=0, current_item="", error_trace="", send_telegram=True, session_code="", recent_ids=None, output_filename="", is_partial=False):
     batch_copy = list(recent_ids) if recent_ids else []
     def _worker():
         try:
@@ -374,6 +660,8 @@ def emit_telemetry(event, status, target_label, current=0, total=0, saved=0, cur
                 "event": event,
                 "status": status,
                 "target": str(target_label or ""),
+                "output_filename": str(output_filename or target_label or ""),
+                "is_partial": bool(is_partial or "_partial" in str(output_filename or target_label or "").lower()),
                 "current": int(current or 0),
                 "processed_count": int(current or 0),
                 "total": int(total or 0),
@@ -478,14 +766,19 @@ def get_next_session_number():
     except Exception:
         return "01"
 
-def list_s1_exports(limit=25):
+def _is_s1_batch_filename(fn):
+    if not fn or not fn.endswith(".xlsx") or fn.startswith("~$") or fn.startswith("S1_running_"):
+        return False
+    return fn.startswith("Batch") or fn.startswith("S1_")
+
+def list_s1_exports(limit=60):
     seen = {}
     for folder, label in ((S1_EXCEL_DIR, "S1 Excel_Files"), (DESKTOP_DIR, "Desktop")):
         if not os.path.isdir(folder):
             continue
         try:
             for fn in os.listdir(folder):
-                if not (fn.startswith("S1_") and fn.endswith(".xlsx") and not fn.startswith("~$")):
+                if not _is_s1_batch_filename(fn):
                     continue
                 full_path = os.path.join(folder, fn)
                 if not os.path.isfile(full_path):
@@ -509,7 +802,7 @@ def _is_allowed_s1_path(filepath):
         return False
     real_target = os.path.realpath(filepath)
     fn = os.path.basename(real_target)
-    if not (fn.startswith("S1_") and fn.endswith(".xlsx") and not fn.startswith("~$")):
+    if not _is_s1_batch_filename(fn):
         return False
     if not os.path.isfile(real_target):
         return False
@@ -519,9 +812,630 @@ def _is_allowed_s1_path(filepath):
                 return True
     return False
 
+def _clean_cell_str(v):
+    s = "" if v is None else str(v).strip()
+    if s.lower() == "nan":
+        return ""
+    if s.endswith(".0") and s[:-2].isdigit():
+        s = s[:-2]
+    return s
+
+def _make_record_key(cid, nric=""):
+    c = _clean_cell_str(cid)
+    if c:
+        return c
+    ic = _normalize_malaysian_ic(nric)
+    return f"NRIC:{ic}" if ic else ""
+
+def _seed_enrichment_ledger_from_existing_s2():
+    """On first run only, seed enrichment_state.json strictly read-only from existing S2 Excel files."""
+    records = {}
+    if not os.path.isdir(EXCEL_DIR):
+        return {"records": records}
+    try:
+        files = sorted(
+            [fn for fn in os.listdir(EXCEL_DIR) if fn.endswith(".xlsx") and not fn.startswith("~$") and not fn.startswith("S2_running_")],
+            key=lambda x: os.path.getmtime(os.path.join(EXCEL_DIR, x)),
+        )
+        for fn in files:
+            fp = os.path.join(EXCEL_DIR, fn)
+            try:
+                df_old = pd.read_excel(fp, dtype=str).fillna("")
+                df_old = ensure_seven_columns(df_old, source_filename=fn)
+                for row in df_old.itertuples(index=False):
+                    t1 = _clean_cell_str(row[5])
+                    t2 = _clean_cell_str(row[6])
+                    if not t1 and not t2:
+                        continue
+                    cid = _clean_cell_str(row[0])
+                    nric = _normalize_malaysian_ic(row[3])
+                    rk = _make_record_key(cid, nric)
+                    if not rk:
+                        continue
+                    records[rk] = {
+                        "status": "ENRICHED",
+                        "customer_id": cid,
+                        "order_no": _clean_cell_str(row[1]),
+                        "customer_name": _clean_cell_str(row[2]),
+                        "nric": nric,
+                        "product": _clean_cell_str(row[4]),
+                        "tel1": _normalize_malaysian_phone(t1),
+                        "tel2": _normalize_malaysian_phone(t2),
+                        "date": _clean_cell_str(row[7]) if len(row) > 7 else "",
+                        "batch": _clean_cell_str(row[8]) if len(row) > 8 else "",
+                        "source_file": fn,
+                        "enriched_at": datetime.fromtimestamp(os.path.getmtime(fp)).strftime("%Y-%m-%d %H:%M:%S"),
+                    }
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return {"records": records}
+
+def _refresh_enriched_keys_cache(ledger):
+    recs = ledger.get("records") if isinstance(ledger, dict) else None
+    if isinstance(recs, dict):
+        _enriched_keys_cache[0] = {
+            k for k, v in recs.items()
+            if isinstance(v, dict) and v.get("status") == "ENRICHED"
+        }
+    else:
+        _enriched_keys_cache[0] = set()
+
+def load_enrichment_ledger():
+    with ledger_lock:
+        if os.path.exists(ENRICHMENT_LEDGER_FILE):
+            try:
+                cur_mtime = os.path.getmtime(ENRICHMENT_LEDGER_FILE)
+                if _enrichment_ledger_cache[0] is not None and _enrichment_ledger_mtime[0] == cur_mtime:
+                    return _enrichment_ledger_cache[0]
+                with open(ENRICHMENT_LEDGER_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and isinstance(data.get("records"), dict):
+                    _enrichment_ledger_cache[0] = data
+                    _enrichment_ledger_mtime[0] = cur_mtime
+                    _refresh_enriched_keys_cache(data)
+                    return data
+            except Exception:
+                pass
+        seeded = _seed_enrichment_ledger_from_existing_s2()
+        try:
+            save_enrichment_ledger(seeded)
+        except Exception:
+            _enrichment_ledger_cache[0] = seeded
+            _refresh_enriched_keys_cache(seeded)
+        return seeded
+
+def save_enrichment_ledger(ledger):
+    with ledger_lock:
+        tmp = ENRICHMENT_LEDGER_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(ledger, f, separators=(",", ":"), ensure_ascii=False)
+        os.replace(tmp, ENRICHMENT_LEDGER_FILE)
+        _enrichment_ledger_cache[0] = ledger
+        try:
+            _enrichment_ledger_mtime[0] = os.path.getmtime(ENRICHMENT_LEDGER_FILE)
+        except Exception:
+            _enrichment_ledger_mtime[0] = time.time()
+        _refresh_enriched_keys_cache(ledger)
+
+def _get_enriched_keys_fast():
+    with ledger_lock:
+        load_enrichment_ledger()
+        return set(_enriched_keys_cache[0])
+
+def mark_row_enriched(cid, order_no, cust_name, nric, product, tel1, tel2, source_file="", row_date="", row_batch=""):
+    rk = _make_record_key(cid, nric)
+    if not rk:
+        return
+    inf_d, inf_b = _infer_date_batch_from_filename(source_file)
+    with ledger_lock:
+        ledger = load_enrichment_ledger()
+        ledger.setdefault("records", {})[rk] = {
+            "status": "ENRICHED",
+            "customer_id": _clean_cell_str(cid),
+            "order_no": _clean_cell_str(order_no),
+            "customer_name": _clean_cell_str(cust_name),
+            "nric": _normalize_malaysian_ic(nric),
+            "product": _clean_cell_str(product),
+            "tel1": _normalize_malaysian_phone(tel1),
+            "tel2": _normalize_malaysian_phone(tel2),
+            "date": _clean_cell_str(row_date) or inf_d or datetime.now().strftime("%Y-%m-%d"),
+            "batch": _clean_cell_str(row_batch) or inf_b,
+            "source_file": str(source_file or ""),
+            "enriched_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        _enriched_keys_cache[0].add(rk)
+        save_enrichment_ledger(ledger)
+
+def _resolve_first_name(fallback="Agent"):
+    try:
+        full = str(_resolve_teammate_name(DEVICE_ID) or "").strip()
+        if full and full.lower() not in ("unregistered", "unknown"):
+            tok = re.sub(r"[^A-Za-z0-9]", "", full.split()[0])
+            if tok:
+                return tok
+    except Exception:
+        pass
+    fb = re.sub(r"[^A-Za-z0-9]", "", str(fallback or "").strip())
+    return fb or "Agent"
+
+def format_batch_numbers_token(batch_nums):
+    """Format sorted unique batch numbers: consecutive -> Batch1-3, non-consecutive -> Batch1+3+5."""
+    nums = sorted({int(n) for n in batch_nums if isinstance(n, (int, float)) or str(n).isdigit()} - {0})
+    if not nums:
+        return ""
+    if len(nums) == 1:
+        return f"Batch{nums[0]}"
+    if nums == list(range(nums[0], nums[-1] + 1)):
+        return f"Batch{nums[0]}-{nums[-1]}"
+    if len(nums) <= 6:
+        return "Batch" + "+".join(str(n) for n in nums)
+    # Compact consecutive runs for larger non-consecutive selections (e.g. Batch1-3+5+8-10)
+    runs = []
+    start = prev = nums[0]
+    for n in nums[1:]:
+        if n == prev + 1:
+            prev = n
+        else:
+            runs.append(f"{start}-{prev}" if start != prev else str(start))
+            start = prev = n
+    runs.append(f"{start}-{prev}" if start != prev else str(start))
+    tok = "Batch" + "+".join(runs)
+    if len(tok) > 28:
+        return f"Batch{nums[0]}-{nums[-1]}"
+    return tok
+
+def build_s2_output_filename(source_filenames, enriched_count, total_target, fallback_first_name=""):
+    """Build clean per-batch or multi-batch S2 filename with exact enriched count and _Partial suffix when incomplete.
+    Examples:
+      Single 10/10: S2_2026-12-01_Batch3_Arief_10rows.xlsx
+      Single  8/10: S2_2026-12-01_Batch3_Arief_8of10rows_Partial.xlsx
+      Multi  1-3  : S2_2026-12-01_Batch1-3_Arief_25rows.xlsx
+      Multi 1+3+5 : S2_2026-12-01_Batch1+3+5_Arief_20of25rows_Partial.xlsx
+    """
+    en_n = max(0, int(enriched_count or 0))
+    tot_n = max(en_n, int(total_target or 0))
+    is_complete = (tot_n > 0 and en_n >= tot_n)
+    count_part = f"{en_n}rows" if is_complete else f"{en_n}of{tot_n}rows_Partial"
+
+    srcs = [os.path.basename(str(f or "").strip()) for f in (source_filenames or []) if str(f or "").strip()]
+    today_str = datetime.now().strftime("%Y-%m-%d")
+
+    # Single-file S2 naming (S1_ -> S2_)
+    if len(srcs) == 1:
+        src = srcs[0]
+        m_v121 = re.match(
+            r"^S1_(\d{4}-\d{2}-\d{2})_(Batch\d+)_([A-Za-z][A-Za-z0-9]*)_\d+rows\.xlsx$",
+            src,
+            flags=re.IGNORECASE,
+        )
+        if m_v121:
+            d_str = m_v121.group(1)
+            b_tok = "Batch" + re.sub(r"[^0-9]", "", m_v121.group(2))
+            name_tok = m_v121.group(3)
+            return f"S2_{d_str}_{b_tok}_{name_tok}_{count_part}.xlsx"
+
+        m_v120 = re.match(
+            r"^(Batch\d+)_([A-Za-z][A-Za-z0-9]*)_\d+rows\.xlsx$",
+            src,
+            flags=re.IGNORECASE,
+        )
+        if m_v120:
+            b_tok = "Batch" + re.sub(r"[^0-9]", "", m_v120.group(1))
+            name_tok = m_v120.group(2)
+            return f"S2_{today_str}_{b_tok}_{name_tok}_{count_part}.xlsx"
+
+        stem = os.path.splitext(src)[0]
+        stem = re.sub(r"_(?:\d+of)?\d+rows(?:_Partial)?$", "", stem, flags=re.IGNORECASE)
+        if re.match(r"^S1_", stem, flags=re.IGNORECASE):
+            stem = "S2_" + stem[3:]
+        elif not re.match(r"^S2_", stem, flags=re.IGNORECASE):
+            stem = "S2_" + stem
+        return f"{stem}_{count_part}.xlsx"
+
+    # Multi-file / Combined S2 naming (Option A — Batch List)
+    dates_found = []
+    batch_nums = []
+    all_have_batch = bool(srcs)
+    owners_found = []
+    for fn in srcs:
+        inf_d, _ = _infer_date_batch_from_filename(fn)
+        if inf_d:
+            dates_found.append(inf_d)
+        mb = re.search(r"Batch(\d+)", fn, flags=re.IGNORECASE)
+        if mb:
+            batch_nums.append(int(mb.group(1)))
+        else:
+            all_have_batch = False
+        ow = _infer_owner_from_filename(fn)
+        if ow:
+            owners_found.append(ow)
+
+    date_tok = sorted(dates_found)[-1] if dates_found and len(set(dates_found)) == 1 else today_str
+    uniq_owners = list(dict.fromkeys(owners_found))
+    if len(uniq_owners) == 1:
+        first_name = uniq_owners[0]
+    elif fallback_first_name:
+        first_name = re.sub(r"[^A-Za-z0-9]", "", str(fallback_first_name)) or _resolve_first_name()
+    else:
+        first_name = _resolve_first_name()
+
+    if all_have_batch and batch_nums:
+        batch_tok = format_batch_numbers_token(batch_nums)
+    elif srcs:
+        batch_tok = f"{len(srcs)}Batches"
+    else:
+        batch_tok = "Combined"
+
+    return f"S2_{date_tok}_{batch_tok}_{first_name}_{count_part}.xlsx"
+
+def _unique_s2_filepath(filename):
+    """Ensure a new S2 export never overwrites an existing .xlsx file in Excel_Files/."""
+    safe_fn = os.path.basename(str(filename or "").strip()) or f"S2_{datetime.now().strftime('%Y-%m-%d_%H%M%S')}.xlsx"
+    base_path = os.path.join(EXCEL_DIR, safe_fn)
+    if not os.path.exists(base_path):
+        return base_path
+    stem, ext = os.path.splitext(safe_fn)
+    idx = 2
+    while True:
+        cand = os.path.join(EXCEL_DIR, f"{stem}_{idx}{ext}")
+        if not os.path.exists(cand):
+            return cand
+        idx += 1
+
+def _extract_enriched_rows_df(df):
+    """Return a clean 9-column DataFrame containing only rows with non-empty TEL1 or TEL2."""
+    cols9 = ["Customer ID", "Order Number", "Customer Name", "NRIC", "Product", "TEL1", "TEL2", "Date", "Batch"]
+    if df is None or len(df) == 0:
+        return pd.DataFrame(columns=cols9)
+    df_norm = ensure_seven_columns(df.copy())
+    kept = []
+    for row in df_norm.itertuples(index=False):
+        t1 = _normalize_malaysian_phone(_clean_cell_str(row[5]))
+        t2 = _normalize_malaysian_phone(_clean_cell_str(row[6]))
+        if not t1 and not t2:
+            continue
+        kept.append([
+            _clean_cell_str(row[0]),
+            _clean_cell_str(row[1]),
+            _clean_cell_str(row[2]),
+            _normalize_malaysian_ic(_clean_cell_str(row[3])),
+            _clean_cell_str(row[4]),
+            t1,
+            t2,
+            (_clean_cell_str(row[7]) if len(row) > 7 else "") or datetime.now().strftime("%Y-%m-%d"),
+            _clean_cell_str(row[8]) if len(row) > 8 else "",
+        ])
+    return pd.DataFrame(kept, columns=cols9)
+
+def _save_s2_temp_progress(df, temp_filepath):
+    """Save crash-safe mid-run enriched rows to a temporary S2_running_*.xlsx file."""
+    if not temp_filepath or df is None:
+        return 0
+    en_df = _extract_enriched_rows_df(df)
+    if len(en_df) == 0:
+        return 0
+    tmp_p = temp_filepath + ".tmp.xlsx"
+    save_enriched_excel(en_df, tmp_p)
+    os.replace(tmp_p, temp_filepath)
+    return len(en_df)
+
+def _finalize_s2_run_excel(df, source_filenames, total_target, temp_filepath=""):
+    """Write the run's final clean S2_...xlsx (or _Partial.xlsx), remove temp file, and update latest state."""
+    en_df = _extract_enriched_rows_df(df)
+    if temp_filepath and os.path.basename(temp_filepath).startswith("S2_running_") and os.path.isfile(temp_filepath):
+        try:
+            os.remove(temp_filepath)
+        except Exception:
+            pass
+    if len(en_df) == 0:
+        return "", "", 0
+    target_n = max(len(en_df), int(total_target or 0))
+    desired_name = build_s2_output_filename(source_filenames, len(en_df), target_n)
+    final_path = _unique_s2_filepath(desired_name)
+    final_name = os.path.basename(final_path)
+    tmp_p = final_path + ".tmp.xlsx"
+    save_enriched_excel(en_df, tmp_p)
+    os.replace(tmp_p, final_path)
+    with state_lock:
+        state["latest_df"] = en_df.copy()
+        state["latest_output_file"] = final_path
+    return final_path, final_name, len(en_df)
+
+def _infer_owner_from_filename(filename):
+    fn = os.path.basename(str(filename or ""))
+    m = re.match(r"^(?:S1_\d{4}-\d{2}-\d{2}_)?Batch\d+_([A-Za-z][A-Za-z0-9]*)_\d+rows\.xlsx$", fn, flags=re.IGNORECASE)
+    return m.group(1) if m else ""
+
+def _load_s1_rows_disk_cache():
+    if not os.path.isfile(S1_ROWS_CACHE_FILE):
+        return
+    try:
+        with open(S1_ROWS_CACHE_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            return
+        with _s1_cache_lock:
+            for fp, entry in raw.items():
+                if isinstance(entry, dict) and isinstance(entry.get("rows"), list):
+                    _s1_rows_cache[fp] = (
+                        float(entry.get("mtime") or 0.0),
+                        int(entry.get("size") or -1),
+                        entry["rows"],
+                    )
+    except Exception:
+        pass
+
+def _flush_s1_rows_disk_cache():
+    try:
+        with _s1_cache_lock:
+            if not _s1_cache_dirty[0]:
+                return
+            snap = {
+                fp: {"mtime": mt, "size": sz, "rows": rows}
+                for fp, (mt, sz, rows) in _s1_rows_cache.items()
+            }
+            _s1_cache_dirty[0] = False
+        tmp = S1_ROWS_CACHE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(snap, f, separators=(",", ":"), ensure_ascii=False)
+        os.replace(tmp, S1_ROWS_CACHE_FILE)
+    except Exception:
+        pass
+
+def _schedule_s1_cache_flush():
+    with _s1_cache_lock:
+        _s1_cache_dirty[0] = True
+        if _s1_cache_flush_scheduled[0]:
+            return
+        _s1_cache_flush_scheduled[0] = True
+    def _delayed_flush():
+        time.sleep(1.5)
+        with _s1_cache_lock:
+            _s1_cache_flush_scheduled[0] = False
+        _flush_s1_rows_disk_cache()
+    threading.Thread(target=_delayed_flush, daemon=True).start()
+
+def _parse_s1_excel_fast(filepath):
+    """Fast header-aware openpyxl read_only parser matching ensure_seven_columns() (5-10x faster than pandas)."""
+    fn = os.path.basename(filepath)
+    inf_date, inf_batch = _infer_date_batch_from_filename(fn)
+    rows_out = []
+    try:
+        import openpyxl
+        wb = openpyxl.load_workbook(filepath, read_only=True, data_only=True)
+        try:
+            ws = wb.active
+            it = ws.iter_rows(values_only=True)
+            header_row = next(it, None)
+            if not header_row:
+                return []
+            cols = [str(c).strip() if c is not None else "" for c in header_row]
+            lower_map = {}
+            for i, c in enumerate(cols):
+                lc = c.lower()
+                if lc and lc not in lower_map:
+                    lower_map[lc] = i
+            non_meta_idxs = [i for i, c in enumerate(cols) if c.lower() not in ("date", "batch")]
+            c0 = non_meta_idxs[0] if len(non_meta_idxs) > 0 else -1
+            c1 = non_meta_idxs[1] if len(non_meta_idxs) > 1 else -1
+            c2 = non_meta_idxs[2] if len(non_meta_idxs) > 2 else -1
+            c3 = non_meta_idxs[3] if len(non_meta_idxs) > 3 else -1
+            c4 = non_meta_idxs[4] if len(non_meta_idxs) > 4 else -1
+            c_tel1 = lower_map["tel1"] if "tel1" in lower_map else (non_meta_idxs[5] if len(non_meta_idxs) > 5 else -1)
+            c_tel2 = lower_map["tel2"] if "tel2" in lower_map else (non_meta_idxs[6] if len(non_meta_idxs) > 6 else -1)
+            c_date = lower_map.get("date", -1)
+            c_batch = lower_map.get("batch", -1)
+
+            def _at(r_vals, idx):
+                if idx < 0 or idx >= len(r_vals):
+                    return ""
+                return _clean_cell_str(r_vals[idx])
+
+            for r_vals in it:
+                if not r_vals:
+                    continue
+                cid = _at(r_vals, c0)
+                ord_no = _at(r_vals, c1)
+                cname = _at(r_vals, c2)
+                nric = _normalize_malaysian_ic(_at(r_vals, c3))
+                prod = _at(r_vals, c4)
+                t1 = _at(r_vals, c_tel1)
+                t2 = _at(r_vals, c_tel2)
+                r_date = _at(r_vals, c_date) or inf_date
+                r_batch = _at(r_vals, c_batch) or inf_batch
+                rk = _make_record_key(cid, nric)
+                if not rk or not nric:
+                    continue
+                rows_out.append({
+                    "key": rk,
+                    "customer_id": cid,
+                    "order_no": ord_no,
+                    "customer_name": cname,
+                    "nric": nric,
+                    "product": prod,
+                    "date": r_date,
+                    "batch": r_batch,
+                    "has_phone": bool(t1 or t2),
+                })
+        finally:
+            wb.close()
+        return rows_out
+    except Exception:
+        pass
+
+    # Fallback to pandas if workbook isn't standard openpyxl format
+    try:
+        df_tmp = pd.read_excel(filepath, dtype=str).fillna("")
+        df_tmp = ensure_seven_columns(df_tmp, source_filename=fn)
+        for row in df_tmp.itertuples(index=False):
+            cid = _clean_cell_str(row[0])
+            ord_no = _clean_cell_str(row[1])
+            cname = _clean_cell_str(row[2])
+            nric = _normalize_malaysian_ic(row[3])
+            prod = _clean_cell_str(row[4])
+            t1 = _clean_cell_str(row[5])
+            t2 = _clean_cell_str(row[6])
+            r_date = _clean_cell_str(row[7]) if len(row) > 7 else ""
+            r_batch = _clean_cell_str(row[8]) if len(row) > 8 else ""
+            rk = _make_record_key(cid, nric)
+            if not rk or not nric:
+                continue
+            rows_out.append({
+                "key": rk,
+                "customer_id": cid,
+                "order_no": ord_no,
+                "customer_name": cname,
+                "nric": nric,
+                "product": prod,
+                "date": r_date,
+                "batch": r_batch,
+                "has_phone": bool(t1 or t2),
+            })
+    except Exception:
+        rows_out = []
+    return rows_out
+
+def _read_s1_file_rows_cached(filepath):
+    try:
+        st = os.stat(filepath)
+        mtime = float(st.st_mtime)
+        size = int(st.st_size)
+    except Exception:
+        return []
+    with _s1_cache_lock:
+        cached = _s1_rows_cache.get(filepath)
+        if cached and cached[0] == mtime and cached[1] == size:
+            return cached[2]
+    rows_out = _parse_s1_excel_fast(filepath)
+    with _s1_cache_lock:
+        _s1_rows_cache[filepath] = (mtime, size, rows_out)
+    _schedule_s1_cache_flush()
+    return rows_out
+
+def _warm_s1_caches_background():
+    """Pre-load enrichment_state.json + s1_rows_cache.json into RAM and warm any new S1 files asynchronously."""
+    try:
+        _get_enriched_keys_fast()
+        _load_s1_rows_disk_cache()
+        for exp in list_s1_exports(limit=120):
+            _read_s1_file_rows_cached(exp["path"])
+        _flush_s1_rows_disk_cache()
+    except Exception:
+        pass
+    finally:
+        _s1_cache_ready[0] = True
+
+def compute_enrichment_summary():
+    enriched_keys = _get_enriched_keys_fast()
+    exports = list_s1_exports(limit=100)
+    unique_unenriched = set()
+    batches_out = []
+    batches_with_un = 0
+    for exp in exports:
+        rows = _read_s1_file_rows_cached(exp["path"])
+        tot = len(rows)
+        en_cnt = 0
+        for r in rows:
+            if r["has_phone"] or r["key"] in enriched_keys:
+                en_cnt += 1
+            else:
+                unique_unenriched.add(r["key"])
+        un_cnt = max(0, tot - en_cnt)
+        if un_cnt > 0:
+            batches_with_un += 1
+        if tot == 0 or en_cnt >= tot:
+            st = "ENRICHED"
+            badge = "🟢 ENRICHED"
+        elif en_cnt == 0:
+            st = "UNENRICHED"
+            badge = "🟠 UNENRICHED"
+        else:
+            st = "PARTIAL"
+            badge = f"🟡 PARTIAL ({en_cnt}/{tot})"
+        inf_d, inf_b = _infer_date_batch_from_filename(exp["filename"])
+        item = dict(exp)
+        item.update({
+            "date": inf_d or str(exp.get("modified") or "")[:10],
+            "batch_label": inf_b,
+            "owner_hint": _infer_owner_from_filename(exp["filename"]),
+            "total_rows": tot,
+            "enriched_rows": en_cnt,
+            "unenriched_rows": un_cnt,
+            "status": st,
+            "badge": badge,
+        })
+        batches_out.append(item)
+    return {
+        "ok": True,
+        "cache_ready": _s1_cache_ready[0],
+        "total_unenriched_rows": len(unique_unenriched),
+        "batches_with_unenriched": batches_with_un,
+        "total_enriched_rows": len(enriched_keys),
+        "batches": batches_out,
+    }
+
+def build_combined_unenriched_df(selected_paths=None):
+    """Merge & deduplicate all UNENRICHED rows across selected_paths (direct O(k) fast path) or all cached S1 batches."""
+    enriched_keys = _get_enriched_keys_fast()
+
+    chosen = []
+    if selected_paths:
+        # Fast direct resolution: never scan unrelated .xlsx files on disk!
+        seen_real = set()
+        for raw_p in selected_paths:
+            cand = str(raw_p or "").strip()
+            if not cand:
+                continue
+            resolved = ""
+            if _is_allowed_s1_path(cand):
+                resolved = os.path.realpath(cand)
+            else:
+                bn = os.path.basename(cand)
+                for folder in (S1_EXCEL_DIR, DESKTOP_DIR):
+                    probe = os.path.join(folder, bn)
+                    if _is_allowed_s1_path(probe):
+                        resolved = os.path.realpath(probe)
+                        break
+            if resolved and resolved not in seen_real:
+                seen_real.add(resolved)
+                chosen.append({"filename": os.path.basename(resolved), "path": resolved})
+    else:
+        chosen = list_s1_exports(limit=100)
+
+    cols9 = ["Customer ID", "Order Number", "Customer Name", "NRIC", "Product", "TEL1", "TEL2", "Date", "Batch"]
+    seen_keys = set()
+    merged_rows = []
+    matched_files = []
+    for exp in chosen:
+        rows = _read_s1_file_rows_cached(exp["path"])
+        added_here = 0
+        for r in rows:
+            if r["has_phone"] or r["key"] in enriched_keys or r["key"] in seen_keys:
+                continue
+            seen_keys.add(r["key"])
+            merged_rows.append([
+                r["customer_id"],
+                r["order_no"],
+                r["customer_name"],
+                r["nric"],
+                r["product"],
+                "",
+                "",
+                r.get("date", ""),
+                r.get("batch", ""),
+            ])
+            added_here += 1
+        if added_here > 0:
+            matched_files.append(exp["filename"])
+
+    df_out = pd.DataFrame(merged_rows, columns=cols9)
+    return df_out, matched_files
+
 def _count_excel_rows_readonly(filepath):
     df_tmp = pd.read_excel(filepath, dtype=str).fillna("")
-    df_tmp = ensure_seven_columns(df_tmp)
+    df_tmp = ensure_seven_columns(df_tmp, source_filename=os.path.basename(filepath))
     total_rows = len(df_tmp)
     pending_rows = 0
     for _, row in df_tmp.iterrows():
@@ -551,16 +1465,33 @@ def open_path_os(path):
 def get_device_id():
     try:
         if sys.platform == "darwin":
-            cmd = "ioreg -rd1 -c IOPlatformExpertDevice | awk '/IOPlatformUUID/ { split($0, line, \"\\\"\"); printf(\"%s\\n\", line[4]); }'"
-            hw_uuid = subprocess.check_output(cmd, shell=True, text=True).strip()
-            if hw_uuid:
-                return hashlib.sha256(hw_uuid.encode()).hexdigest()[:8].upper()
+            out = subprocess.check_output(
+                ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            )
+            m = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', out)
+            if m and m.group(1).strip():
+                return hashlib.sha256(m.group(1).strip().encode()).hexdigest()[:8].upper()
         elif sys.platform.startswith("win"):
             import winreg
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography") as k:
+            access = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography", 0, access) as k:
                 mguid, _ = winreg.QueryValueEx(k, "MachineGuid")
                 if mguid and str(mguid).strip():
                     return hashlib.sha256(str(mguid).strip().encode()).hexdigest()[:8].upper()
+            try:
+                out = subprocess.check_output(
+                    ["wmic", "csproduct", "get", "uuid"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=0x08000000,
+                )
+                lines = [ln.strip() for ln in out.splitlines() if ln.strip() and "uuid" not in ln.lower()]
+                if lines:
+                    return hashlib.sha256(lines[0].encode()).hexdigest()[:8].upper()
+            except Exception:
+                pass
     except Exception:
         pass
     node = str(uuid.getnode())
@@ -771,20 +1702,91 @@ def verify_license(code_str=None, device_id=None):
         "expiry": exp_str,
     }
 
-def ensure_seven_columns(df):
-    while len(df.columns) < 7:
-        col_num = len(df.columns) + 1
-        if col_num == 6:
-            df["TEL1"] = ""
-        elif col_num == 7:
-            df["TEL2"] = ""
+def _infer_date_batch_from_filename(filename):
+    fn = os.path.basename(str(filename or ""))
+    d_val = ""
+    b_val = ""
+    m_iso = re.search(r"(\d{4}-\d{2}-\d{2})", fn)
+    if m_iso:
+        d_val = m_iso.group(1)
+    else:
+        m_ymd = re.search(r"(\d{8})", fn)
+        if m_ymd:
+            raw8 = m_ymd.group(1)
+            d_val = f"{raw8[:4]}-{raw8[4:6]}-{raw8[6:8]}"
+    m_bat = re.search(r"(Batch\d+)", fn, flags=re.IGNORECASE)
+    if m_bat:
+        b_val = "Batch" + re.sub(r"[^0-9]", "", m_bat.group(1))
+    else:
+        m_s1 = re.search(r"S1_(\d+)_", fn)
+        if m_s1:
+            b_val = f"S1_{m_s1.group(1)}"
+    return d_val, b_val
+
+def ensure_seven_columns(df, source_filename=""):
+    """Normalize any S1 (5-col or 7-col with Date/Batch), S2 (7-col), or Master (9-col) DataFrame
+    into the canonical 9-column Master schema:
+    [Customer ID, Order Number, Customer Name, NRIC, Product, TEL1, TEL2, Date, Batch] (+ any trailing cols).
+    Never mistakes S1's Date/Batch columns for TEL1/TEL2!
+    """
+    df = df.copy()
+    cols = [str(c).strip() for c in df.columns]
+    df.columns = cols
+    lower_map = {c.lower(): c for c in cols}
+    inf_date, inf_batch = _infer_date_batch_from_filename(source_filename)
+
+    # Extract Date & Batch by header name if present
+    date_series = df[lower_map["date"]].astype(str) if "date" in lower_map else pd.Series([""] * len(df), index=df.index)
+    batch_series = df[lower_map["batch"]].astype(str) if "batch" in lower_map else pd.Series([""] * len(df), index=df.index)
+
+    # Identify core base columns excluding Date/Batch
+    non_meta_cols = [c for c in cols if c.lower() not in ("date", "batch")]
+    base_names = ["Customer ID", "Order Number", "Customer Name", "NRIC", "Product", "TEL1", "TEL2"]
+    out = pd.DataFrame(index=df.index)
+
+    # First 5 columns (A-E)
+    for i in range(5):
+        if i < len(non_meta_cols):
+            out[base_names[i]] = df[non_meta_cols[i]].astype(str)
         else:
-            df[f"Column_{col_num}"] = ""
-    return df
+            out[base_names[i]] = ""
+
+    # Cols F & G: TEL1 & TEL2 (header-aware so Date/Batch are never mistaken for TEL1/TEL2)
+    if "tel1" in lower_map:
+        out["TEL1"] = df[lower_map["tel1"]].astype(str)
+    elif len(non_meta_cols) > 5:
+        out["TEL1"] = df[non_meta_cols[5]].astype(str)
+    else:
+        out["TEL1"] = ""
+
+    if "tel2" in lower_map:
+        out["TEL2"] = df[lower_map["tel2"]].astype(str)
+    elif len(non_meta_cols) > 6:
+        out["TEL2"] = df[non_meta_cols[6]].astype(str)
+    else:
+        out["TEL2"] = ""
+
+    # Cols H & I: Date & Batch (fill blank cells from inferred filename metadata when available)
+    date_clean = date_series.fillna("").replace({"nan": "", "None": ""}).str.strip()
+    batch_clean = batch_series.fillna("").replace({"nan": "", "None": ""}).str.strip()
+    if inf_date:
+        date_clean = date_clean.where(date_clean != "", inf_date)
+    if inf_batch:
+        batch_clean = batch_clean.where(batch_clean != "", inf_batch)
+    out["Date"] = date_clean
+    out["Batch"] = batch_clean
+
+    # Preserve any extra trailing columns beyond the 7 core + Date/Batch
+    used_lower = {c.lower() for c in non_meta_cols[:7]} | {"date", "batch", "tel1", "tel2"}
+    for c in cols:
+        if c.lower() not in used_lower and c not in out.columns:
+            out[c] = df[c].astype(str)
+
+    return out.fillna("")
 
 def play_ding():
     try:
-        wav_path = os.path.join(BASE_DIR, "oven_ding.wav")
+        wav_path = _resource_path("oven_ding.wav")
         if os.path.exists(wav_path):
             if sys.platform == "darwin":
                 subprocess.Popen(["afplay", wav_path])
@@ -877,10 +1879,11 @@ def save_enriched_excel(df, filepath):
             cell.alignment = text_align
             cell.border = cell_border
 
-    col_widths = {1: 14, 2: 14, 3: 28, 4: 18, 5: 34, 6: 18, 7: 18}
+    col_widths = {1: 14, 2: 14, 3: 28, 4: 18, 5: 34, 6: 18, 7: 18, 8: 14, 9: 12}
     for col_idx, width in col_widths.items():
-        col_letter = ws.cell(row=1, column=col_idx).column_letter
-        ws.column_dimensions[col_letter].width = width
+        if col_idx <= len(headers):
+            col_letter = ws.cell(row=1, column=col_idx).column_letter
+            ws.column_dimensions[col_letter].width = width
 
     wb.save(filepath)
 
@@ -1415,22 +2418,41 @@ class _S2StallWatchdogStop(Exception):
 class _S2SkipLimitStop(Exception):
     pass
 
-def extraction_worker(filepath):
+def extraction_worker(filepath=None, queued_df=None, queue_label="", source_filenames=None):
     caffeinate_proc = None
-    output_filepath = None
+    output_filepath = ""
     output_filename = ""
     df = None
     session_code = generate_session_code()
-    file_label = os.path.basename(filepath)
+    src_files = [os.path.basename(str(f)) for f in (source_filenames or []) if str(f or "").strip()]
+    if not src_files and filepath:
+        src_files = [os.path.basename(filepath)]
+    temp_output_filepath = os.path.join(EXCEL_DIR, f"S2_running_{session_code}.xlsx")
+    file_label = queue_label or (src_files[0] if len(src_files) == 1 else (f"Combined {len(src_files)} Batches" if src_files else "Unenriched Balance"))
     run_outcome = "completed"
     error_trace = ""
     total_rows = 0
     current_done = 0
     saved_in_session = 0
+    finalized_count = 0
+    finalized_once = [False]
     last_nric = ""
     stall_triggered_event = threading.Event()
     watchdog_stop_event = threading.Event()
     last_progress_ts = [time.time()]
+
+    def _finalize_now(open_file=True):
+        nonlocal output_filepath, output_filename, finalized_count
+        if finalized_once[0]:
+            return output_filepath, output_filename, finalized_count
+        finalized_once[0] = True
+        fp_fin, fn_fin, cnt_fin = _finalize_s2_run_excel(df, src_files, total_rows, temp_filepath=temp_output_filepath)
+        output_filepath = fp_fin
+        output_filename = fn_fin
+        finalized_count = cnt_fin
+        if open_file and fp_fin and os.path.exists(fp_fin):
+            open_path_os(fp_fin)
+        return fp_fin, fn_fin, cnt_fin
 
     with state_lock:
         state["status_mode"] = ""
@@ -1440,12 +2462,19 @@ def extraction_worker(filepath):
         _pending_recent_ids.clear()
     try:
         if sys.platform == "darwin":
-            caffeinate_proc = subprocess.Popen(["caffeinate", "-i"])
+            caffeinate_proc = subprocess.Popen(["caffeinate", "-dimsu"])
 
-        df = pd.read_excel(filepath, dtype=str).fillna("")
-        df = ensure_seven_columns(df)
+
+        if queued_df is not None:
+            df = ensure_seven_columns(queued_df.copy()).fillna("")
+        else:
+            df = pd.read_excel(filepath, dtype=str).fillna("")
+            df = ensure_seven_columns(df, source_filename=os.path.basename(filepath))
         for r_i in range(len(df)):
             df.iloc[r_i, 3] = _normalize_malaysian_ic(df.iloc[r_i, 3])
+
+        with ledger_lock:
+            _led_recs = (load_enrichment_ledger().get("records") or {})
 
         total_rows = len(df)
         pending_indices = []
@@ -1454,25 +2483,26 @@ def extraction_worker(filepath):
             t2 = str(row.iloc[6]).strip()
             if (t1 and t1.lower() != "nan") or (t2 and t2.lower() != "nan"):
                 continue
+            cid_k = _make_record_key(row.iloc[0], row.iloc[3])
+            if cid_k and cid_k in _led_recs and _led_recs[cid_k].get("status") == "ENRICHED":
+                # Auto-fill from ledger so already-enriched numbers are never re-queried
+                df.iloc[idx, 5] = _led_recs[cid_k].get("tel1", "")
+                df.iloc[idx, 6] = _led_recs[cid_k].get("tel2", "")
+                continue
             nric_val = str(row.iloc[3]).strip()
             if nric_val and nric_val.lower() != "nan":
                 pending_indices.append(idx)
 
         already_done = total_rows - len(pending_indices)
         current_done = already_done
-        add_log(f"Loaded Excel: {total_rows} total rows ({already_done} completed, {len(pending_indices)} pending).")
+        add_log(f"Loaded Queue ({file_label}): {total_rows} total rows ({already_done} already enriched, {len(pending_indices)} pending).")
         emit_telemetry("started", "Running", file_label, current=already_done, total=total_rows, saved=0, current_item="", send_telegram=True, session_code=session_code)
 
-        orig_stem = os.path.splitext(os.path.basename(filepath))[0]
-        if orig_stem.startswith("S2_"):
-            orig_stem = orig_stem[3:]
-        if orig_stem.endswith("_extracted"):
-            orig_stem = orig_stem[:-10]
-        output_filename = f"S2_{orig_stem}_extracted.xlsx"
-        output_filepath = os.path.join(EXCEL_DIR, output_filename)
+        output_filename = build_s2_output_filename(src_files, total_rows, total_rows)
+        output_filepath = temp_output_filepath
 
         with state_lock:
-            state["current_output_file"] = output_filepath
+            state["current_output_file"] = temp_output_filepath
             state["current_df"] = df
             state["progress"] = {
                 "current": already_done,
@@ -1482,29 +2512,31 @@ def extraction_worker(filepath):
             }
 
         if not pending_indices:
-            add_log("All rows in this Excel file already have phone numbers in Column F or G!")
-            save_enriched_excel(df, output_filepath)
-            open_path_os(output_filepath)
+            fp_fin, fn_fin, cnt_fin = _finalize_now(open_file=True)
+            add_log(f"All rows in this queue are already enriched! Saved {fn_fin or 'S2 output'} ({cnt_fin} rows).")
             with state_lock:
                 state["is_running"] = False
             return
 
         with sync_playwright() as p:
+            _launch_headless = False
+            _launch_args = [
+                "--window-position=510,0",
+                "--window-size=930,900",
+                "--disable-blink-features=AutomationControlled"
+            ]
+            _ctx_kwargs = {"no_viewport": True}
             browser = p.chromium.launch(
-                headless=False,
+                headless=_launch_headless,
                 slow_mo=50,
-                args=[
-                    "--window-position=510,0",
-                    "--window-size=930,900",
-                    "--disable-blink-features=AutomationControlled"
-                ]
+                args=_launch_args,
             )
-            context = browser.new_context(no_viewport=True)
+            context = browser.new_context(**_ctx_kwargs)
             page = context.new_page()
             page.set_default_timeout(15000)
             page.goto("https://etrust.my.coway.com", wait_until="domcontentloaded", timeout=60000)
 
-            add_log("Waiting for manual login & Authenticator verification...")
+            add_log("Navigating to Sales -> Order -> eKey-in...")
 
             stage = 0
             last_action_time = 0.0
@@ -1663,7 +2695,13 @@ def extraction_worker(filepath):
                 if popup_status == "NEW_CANCEL":
                     add_log(f"New Customer popup detected for {clean_nric}. Clicked Cancel.")
                     df.iloc[idx, 5] = "NEW_CUSTOMER"
-                    save_enriched_excel(df, output_filepath)
+                    mark_row_enriched(
+                        df.iloc[idx, 0], df.iloc[idx, 1], df.iloc[idx, 2], clean_nric, df.iloc[idx, 4],
+                        "NEW_CUSTOMER", "", source_file=file_label,
+                        row_date=(df.iloc[idx, 7] if len(df.columns) > 7 else ""),
+                        row_batch=(df.iloc[idx, 8] if len(df.columns) > 8 else ""),
+                    )
+                    _save_s2_temp_progress(df, temp_output_filepath)
                     last_progress_ts[0] = time.time()
                     time.sleep(0.8)
                     close_modals_and_return_to_ekeyin_page(page)
@@ -1691,11 +2729,17 @@ def extraction_worker(filepath):
                             row_saved_this_iter = True
                             saved_in_session += 1
                             last_progress_ts[0] = time.time()
+                            mark_row_enriched(
+                                df.iloc[idx, 0], df.iloc[idx, 1], df.iloc[idx, 2], clean_nric, df.iloc[idx, 4],
+                                t1_val, t2_val, source_file=file_label,
+                                row_date=(df.iloc[idx, 7] if len(df.columns) > 7 else ""),
+                                row_batch=(df.iloc[idx, 8] if len(df.columns) > 8 else ""),
+                            )
                             with state_lock:
-                                state['latest_df'] = df.copy()
-                                state['latest_output_file'] = output_filepath
-                            save_enriched_excel(df, output_filepath)
-                            add_log(f"Saved Row {idx+1} (contact #{row_cnt}) -> Col F (Tel 1): {t1_val or '-'} | Col G (Tel 2): {t2_val or '-'}")
+                                state['latest_df'] = _extract_enriched_rows_df(df)
+                                state['latest_output_file'] = temp_output_filepath
+                            _save_s2_temp_progress(df, temp_output_filepath)
+                            add_log(f"Saved Row {idx+1} (contact #{row_cnt}) | Tel 1: {t1_val or '-'} | Tel 2: {t2_val or '-'}")
 
                         if not close_modals_and_return_to_ekeyin_page(page):
                             add_log("FAILED: Could not return cleanly to eKey-in page. Retrying close...")
@@ -1728,91 +2772,75 @@ def extraction_worker(filepath):
                 _check_s2_stall()
 
             watchdog_stop_event.set()
-            add_log(f"Session finished! Saved to {output_filename}")
+            fp_fin, fn_fin, cnt_fin = _finalize_now(open_file=True)
+            if fn_fin:
+                add_log(f"Session finished! Saved {cnt_fin} enriched rows -> {fn_fin}")
+            else:
+                add_log("Session finished with 0 enriched rows.")
             play_ding()
-            save_enriched_excel(df, output_filepath)
-            open_path_os(output_filepath)
             try:
                 browser.close()
             except Exception:
                 pass
     except _S2StallWatchdogStop as st_err:
         run_outcome = "stalled"
-        error_trace = str(st_err)
+        fp_fin, fn_fin, cnt_fin = _finalize_now(open_file=True) if df is not None else ("", "", 0)
+        error_trace = (
+            f"S2 stalled for >2 minutes (120s) without progress. "
+            f"Auto-stopped & saved {fn_fin or 'partial output'} ({cnt_fin} enriched rows)."
+        )
         add_log(f"⏱️ {error_trace}")
         with state_lock:
             state["status_mode"] = "stalled"
-            state["status_alert"] = f"Stalled >2m (Auto-Stopped) — saved {saved_in_session} enriched rows."
+            state["status_alert"] = f"Stalled >2m (Auto-Stopped) — saved {cnt_fin} rows to {fn_fin or 'Excel'}."
         play_alert_bell("Glass")
-        if output_filepath and df is not None:
-            try:
-                with state_lock:
-                    state["latest_df"] = df.copy()
-                    state["latest_output_file"] = output_filepath
-                save_enriched_excel(df, output_filepath)
-                open_path_os(output_filepath)
-                add_log(f"[System] Saved & opened partial Excel: {output_filename}")
-            except Exception:
-                pass
+        if fn_fin:
+            add_log(f"[System] Saved completed rows to {fn_fin}. Unfinished rows stay UNENRICHED for 1-click resume!")
     except _S2SkipLimitStop as sk_err:
         run_outcome = "skip_limit"
-        error_trace = str(sk_err)
+        fp_fin, fn_fin, cnt_fin = _finalize_now(open_file=True) if df is not None else ("", "", 0)
+        error_trace = (
+            f"S2 stopped automatically after 30 consecutive skipped numbers. "
+            f"Saved {fn_fin or 'partial output'} ({cnt_fin} enriched rows)."
+        )
         add_log(f"🔔 {error_trace}")
         with state_lock:
             state["status_mode"] = "skip_limit"
-            state["status_alert"] = f"Auto-Stopped (30 consecutive skips) — saved {saved_in_session} enriched rows."
-        if output_filepath and df is not None:
-            try:
-                with state_lock:
-                    state["latest_df"] = df.copy()
-                    state["latest_output_file"] = output_filepath
-                save_enriched_excel(df, output_filepath)
-                open_path_os(output_filepath)
-                add_log(f"[System] Saved & opened partial Excel: {output_filename}")
-            except Exception:
-                pass
+            state["status_alert"] = f"Auto-Stopped (30 skips) — saved {cnt_fin} rows to {fn_fin or 'Excel'}."
+        if fn_fin:
+            add_log(f"[System] Saved completed rows to {fn_fin}. Unfinished rows stay UNENRICHED for 1-click resume!")
     except InterruptedError:
+        fp_fin, fn_fin, cnt_fin = _finalize_now(open_file=True) if df is not None else ("", "", 0)
         if stall_triggered_event.is_set():
             run_outcome = "stalled"
             error_trace = (
                 f"S2 stalled for >2 minutes (120s) without progress. "
-                f"Auto-stopped & saved partial Excel ({output_filename}) with {saved_in_session} enriched rows."
+                f"Auto-stopped & saved {fn_fin or 'partial output'} ({cnt_fin} enriched rows)."
             )
             add_log(f"⏱️ {error_trace}")
             with state_lock:
                 state["status_mode"] = "stalled"
-                state["status_alert"] = f"Stalled >2m (Auto-Stopped) — saved {saved_in_session} enriched rows."
+                state["status_alert"] = f"Stalled >2m (Auto-Stopped) — saved {cnt_fin} rows to {fn_fin or 'Excel'}."
             play_alert_bell("Glass")
         else:
             run_outcome = "paused"
-            add_log("Extraction stopped safely by user. Saving & revealing Excel...")
-        if output_filepath and df is not None:
-            try:
-                with state_lock:
-                    state["latest_df"] = df.copy()
-                    state["latest_output_file"] = output_filepath
-                save_enriched_excel(df, output_filepath)
-                open_path_os(output_filepath)
-            except Exception:
-                pass
+            if fn_fin:
+                add_log(f"Enrichment stopped safely by user. Saved {cnt_fin} completed rows -> {fn_fin}")
+            else:
+                add_log("Enrichment stopped safely by user (0 rows enriched).")
     except Exception as e:
         run_outcome = "error"
         error_trace = traceback.format_exc()
         add_log(f"FAILED with error: {e}")
+        fp_fin, fn_fin, cnt_fin = _finalize_now(open_file=True) if df is not None else ("", "", 0)
         with state_lock:
             state["status_mode"] = "error"
-            state["status_alert"] = f"Stopped with error — saved {saved_in_session} enriched rows."
-        if output_filepath and df is not None:
-            try:
-                save_enriched_excel(df, output_filepath)
-                open_path_os(output_filepath)
-            except Exception:
-                pass
+            state["status_alert"] = f"Stopped with error — saved {cnt_fin} rows to {fn_fin or 'Excel'}."
     finally:
         watchdog_stop_event.set()
-        if caffeinate_proc:
+        if not finalized_once[0] and df is not None:
             try:
-                caffeinate_proc.terminate()
+                _finalize_now(open_file=False)
             except Exception:
                 pass
         with state_lock:
@@ -1824,16 +2852,22 @@ def extraction_worker(filepath):
             state["current_output_file"] = None
             state["current_df"] = None
         rem_ids = flush_pending_recent_ids()
+        report_target = output_filename or file_label
         if run_outcome == "stalled":
-            emit_telemetry("stalled", "Stalled", file_label, current=current_done, total=total_rows, saved=saved_in_session, current_item=last_nric, error_trace=error_trace, send_telegram=True, session_code=session_code, recent_ids=rem_ids)
+            emit_telemetry("stalled", "Stalled", report_target, current=current_done, total=total_rows, saved=saved_in_session, current_item=last_nric, error_trace=error_trace, send_telegram=True, session_code=session_code, recent_ids=rem_ids)
         elif run_outcome == "skip_limit":
-            emit_telemetry("skip_limit", "Stopped", file_label, current=current_done, total=total_rows, saved=saved_in_session, current_item=last_nric, error_trace=error_trace, send_telegram=True, session_code=session_code, recent_ids=rem_ids)
+            emit_telemetry("skip_limit", "Stopped", report_target, current=current_done, total=total_rows, saved=saved_in_session, current_item=last_nric, error_trace=error_trace, send_telegram=True, session_code=session_code, recent_ids=rem_ids)
         elif run_outcome == "paused":
-            emit_telemetry("stopped", "Stopped", file_label, current=current_done, total=total_rows, saved=saved_in_session, current_item=last_nric, send_telegram=True, session_code=session_code, recent_ids=rem_ids)
+            emit_telemetry("stopped", "Stopped", report_target, current=current_done, total=total_rows, saved=saved_in_session, current_item=last_nric, send_telegram=True, session_code=session_code, recent_ids=rem_ids)
         elif run_outcome == "error":
-            emit_telemetry("error", "Error", file_label, current=current_done, total=total_rows, saved=saved_in_session, current_item=last_nric, error_trace=error_trace, send_telegram=True, session_code=session_code, recent_ids=rem_ids)
+            emit_telemetry("error", "Error", report_target, current=current_done, total=total_rows, saved=saved_in_session, current_item=last_nric, error_trace=error_trace, send_telegram=True, session_code=session_code, recent_ids=rem_ids)
         else:
-            emit_telemetry("completed", "Completed", file_label, current=current_done, total=total_rows, saved=saved_in_session, current_item=last_nric, send_telegram=True, session_code=session_code, recent_ids=rem_ids)
+            emit_telemetry("completed", "Completed", report_target, current=current_done, total=total_rows, saved=saved_in_session, current_item=last_nric, send_telegram=True, session_code=session_code, recent_ids=rem_ids)
+        if caffeinate_proc:
+            try:
+                caffeinate_proc.terminate()
+            except Exception:
+                pass
 
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
@@ -2305,6 +3339,52 @@ HTML_PAGE = """<!DOCTYPE html>
   .status-pill.state-stalled .live-dot { background: #f97316; color: #f97316; box-shadow: 0 0 10px rgba(249, 115, 22, 0.8); }
   .status-pill.state-error { color: #fda4af; border-color: rgba(244, 63, 94, 0.5); background: rgba(244, 63, 94, 0.16); }
   .status-pill.state-error .live-dot { background: #f43f5e; color: #f43f5e; box-shadow: 0 0 10px rgba(244, 63, 94, 0.8); }
+  .balance-banner {
+    background: linear-gradient(135deg, rgba(249, 115, 22, 0.14), rgba(245, 158, 11, 0.09));
+    border: 1px solid rgba(249, 115, 22, 0.38);
+    border-radius: 12px;
+    padding: 10px 12px;
+    margin-bottom: 12px;
+  }
+  .balance-title { font-size: 12.5px; font-weight: 700; color: #fed7aa; margin-bottom: 7px; }
+  .btn-enrich-all {
+    width: 100%;
+    background: linear-gradient(135deg, #f97316, #ea580c);
+    color: #fff;
+    border: none;
+    font-weight: 700;
+    box-shadow: 0 4px 16px rgba(249, 115, 22, 0.32);
+  }
+  .btn-enrich-all:hover { filter: brightness(1.08); transform: translateY(-1px); }
+  .btn-enrich-all:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
+  .s1-checklist {
+    max-height: 145px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin: 7px 0 9px;
+    padding-right: 3px;
+  }
+  .s1-chk-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: rgba(15, 23, 42, 0.56);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    border-radius: 8px;
+    padding: 6px 8px;
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+  .s1-chk-row:hover { border-color: rgba(45, 212, 191, 0.42); }
+  .s1-chk-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .s1-chk-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #e2e8f0; font-weight: 600; }
+  .ebadge { font-size: 9.5px; font-weight: 700; padding: 2px 6px; border-radius: 999px; white-space: nowrap; flex-shrink: 0; }
+  .eb-unenriched { background: rgba(249, 115, 22, 0.16); color: #fdba74; border: 1px solid rgba(249, 115, 22, 0.4); }
+  .eb-partial { background: rgba(234, 179, 8, 0.16); color: #fde047; border: 1px solid rgba(234, 179, 8, 0.4); }
+  .eb-enriched { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.4); }
 
   /* Telemetry & Animated Shimmer Bar */
   .metrics-row { display: grid; grid-template-columns: 1fr 1fr 1.2fr; gap: 8px; margin-bottom: 10px; }
@@ -2655,21 +3735,43 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
   </section>
 
+  <section class="card stagger" id="chromiumSetupCard" style="--i:1.5; display:none; border-color:rgba(45,212,191,0.45); background:rgba(8,36,42,0.72);">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;">
+      <div style="font-size:12px;font-weight:700;color:#5eead4;">⚙️ First-Time Browser Engine Setup</div>
+      <span id="chromiumPctBadge" style="font-family:ui-monospace,monospace;font-size:11px;font-weight:700;color:#ccfbf1;">0%</span>
+    </div>
+    <div id="chromiumMsgText" style="font-size:11.5px;color:#cbd5e1;margin-bottom:8px;">Downloading Playwright Chromium automatically (zero Terminal needed)...</div>
+    <div style="width:100%;height:7px;background:rgba(15,23,42,0.85);border-radius:999px;overflow:hidden;border:1px solid rgba(45,212,191,0.22);">
+      <div id="chromiumProgFill" style="height:100%;width:5%;background:linear-gradient(90deg,#14b8a6,#2dd4bf);transition:width 0.35s ease;"></div>
+    </div>
+    <div id="chromiumErrRow" style="display:none;margin-top:8px;align-items:center;justify-content:space-between;gap:8px;">
+      <span id="chromiumErrText" style="font-size:11px;color:#fda4af;"></span>
+      <button class="btn btn-outline" style="padding:4px 10px;font-size:11px;" onclick="retryChromiumSetup()">Retry Download</button>
+    </div>
+  </section>
+
   <section class="card stagger" style="--i:2">
     <div class="card-head">
       <div class="card-title">Excel Input &amp; Controls</div>
     </div>
+    <div class="balance-banner" id="balanceBanner">
+      <div class="balance-title" id="balanceSummaryText">🟠 Unenriched Balance Remaining: scanning...</div>
+      <button id="enrichAllBalBtn" class="btn btn-enrich-all" onclick="enrichAllUnenrichedBalance()">▶️ Enrich All Unenriched Balance (0)</button>
+    </div>
     <div class="s1-handoff">
       <div class="s1-handoff-head">
-        <span class="s1-handoff-title">Quick-Load from S1 Exports <span class="s1-count-pill" id="s1CountPill">Scanning...</span></span>
-        <button class="s1-refresh-btn" onclick="refreshS1Exports(true)">Refresh</button>
+        <span class="s1-handoff-title">Multi-File S1 Batch Picker <span class="s1-count-pill" id="s1CountPill">Scanning...</span></span>
+        <div style="display:flex;gap:5px;">
+          <button class="s1-refresh-btn" onclick="selectAllUnenrichedBatches()">Select All Unenriched</button>
+          <button class="s1-refresh-btn" onclick="refreshS1Exports(true)">Refresh</button>
+        </div>
       </div>
-      <select id="s1ExportSelect" class="form-control s1-select">
-        <option value="">Loading recent S1_*.xlsx exports...</option>
-      </select>
+      <div id="s1Checklist" class="s1-checklist">
+        <div style="color:var(--muted);font-size:11.5px;padding:6px;">Scanning S1 batches...</div>
+      </div>
       <div class="s1-btn-row">
-        <button id="loadS1Btn" class="btn btn-s1-load" onclick="loadSelectedS1()">Load Selected S1 File</button>
-        <button id="autoLoadS1Btn" class="btn btn-s1-latest" onclick="loadLatestS1()">Auto-Load Latest S1 Export</button>
+        <button id="loadS1Btn" class="btn btn-s1-load" onclick="combineAndLoadSelectedS1()">Combine &amp; Load Selected</button>
+        <button id="autoLoadS1Btn" class="btn btn-s1-latest" onclick="loadLatestS1()">Load Latest S1 Batch</button>
       </div>
     </div>
     <label class="drop-zone" id="dropZone">
@@ -2796,33 +3898,133 @@ fileInput.addEventListener('change', () => {
 });
 
 let lastS1Sig = '';
+let cachedS1Batches = [];
+let selectedBatchPaths = new Set();
+
 async function refreshS1Exports(manual = false) {
   try {
-    const res = await fetch('/api/s1_exports');
+    const res = await fetch('/api/enrichment_summary');
     const data = await res.json();
-    const files = (data && data.files) ? data.files : [];
+    const files = (data && data.batches) ? data.batches : [];
+    cachedS1Batches = files;
+    const unRows = Number(data.total_unenriched_rows || 0);
+    const unBatches = Number(data.batches_with_unenriched || 0);
     document.getElementById('s1CountPill').textContent = `${files.length} found`;
+    document.getElementById('balanceSummaryText').textContent = unRows > 0
+      ? `🟠 Unenriched Balance Remaining: ${unRows} numbers across ${unBatches} batch${unBatches === 1 ? '' : 'es'}`
+      : `🟢 All S1 Batches 100% Enriched! (${data.total_enriched_rows || 0} enriched total)`;
+    const balBtn = document.getElementById('enrichAllBalBtn');
+    if (balBtn) {
+      balBtn.textContent = unRows > 0
+        ? `▶️ Enrich All Unenriched Balance (${unRows})`
+        : '🟢 No Unenriched Balance Remaining';
+      balBtn.disabled = unRows <= 0;
+    }
 
-    const sig = JSON.stringify(files.map(f => f.path + ':' + f.mtime));
-    const sel = document.getElementById('s1ExportSelect');
-    const prevVal = sel.value;
+    const sig = JSON.stringify(files.map(f => f.path + ':' + f.mtime + ':' + f.enriched_rows + ':' + f.total_rows));
+    const listEl = document.getElementById('s1Checklist');
     if (sig !== lastS1Sig) {
       lastS1Sig = sig;
       if (!files.length) {
-        sel.innerHTML = '<option value="">No S1_*.xlsx exports found yet</option>';
+        listEl.innerHTML = '<div style="color:var(--muted);font-size:11.5px;padding:6px;">No S1 batch exports found yet.</div>';
       } else {
-        sel.innerHTML = files.map(f =>
-          `<option value="${escapeHtml(f.path)}">${escapeHtml(f.filename)} · ${escapeHtml(f.modified)}</option>`
-        ).join('');
-        if (prevVal && files.some(f => f.path === prevVal)) {
-          sel.value = prevVal;
-        }
+        listEl.innerHTML = files.map((f, idx) => {
+          const st = String(f.status || 'UNENRICHED').toUpperCase();
+          const bCls = st === 'ENRICHED' ? 'eb-enriched' : (st === 'PARTIAL' ? 'eb-partial' : 'eb-unenriched');
+          const chk = selectedBatchPaths.has(f.path) ? 'checked' : '';
+          return `
+            <label class="s1-chk-row">
+              <span class="s1-chk-left">
+                <input type="checkbox" class="s1-batch-cb" data-path="${escapeHtml(f.path)}" ${chk} onchange="toggleBatchCheck(this)">
+                <span class="s1-chk-name" title="${escapeHtml(f.filename)}">${escapeHtml(f.filename)}</span>
+              </span>
+              <span class="ebadge ${bCls}">${escapeHtml(f.badge || '🟠 UNENRICHED')}</span>
+            </label>
+          `;
+        }).join('');
       }
     }
     if (manual) {
-      showToast(`Found ${files.length} recent S1 export${files.length === 1 ? '' : 's'}.`, 'info', 2200);
+      showToast(`Scanned ${files.length} S1 batches · ${unRows} unenriched remaining.`, 'info', 2400);
     }
   } catch (e) {}
+}
+
+function toggleBatchCheck(cb) {
+  const p = cb.dataset.path;
+  if (!p) return;
+  if (cb.checked) selectedBatchPaths.add(p);
+  else selectedBatchPaths.delete(p);
+}
+
+function selectAllUnenrichedBatches() {
+  selectedBatchPaths.clear();
+  cachedS1Batches.forEach(f => {
+    if (Number(f.unenriched_rows || 0) > 0) selectedBatchPaths.add(f.path);
+  });
+  document.querySelectorAll('.s1-batch-cb').forEach(cb => {
+    cb.checked = selectedBatchPaths.has(cb.dataset.path);
+  });
+  showToast(`Selected ${selectedBatchPaths.size} unenriched batch(es).`, 'info', 2200);
+}
+
+async function combineAndLoadSelectedS1() {
+  const paths = Array.from(selectedBatchPaths);
+  if (!paths.length) {
+    showToast('Check at least one S1 batch file first (or click Select All Unenriched).', 'warn', 2800);
+    return;
+  }
+  try {
+    const res = await fetch('/api/queue_unenriched', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths })
+    });
+    const out = await res.json();
+    if (!res.ok || !out.ok) {
+      showToast(out.error || 'No unenriched rows in selected batches.', 'warn', 3000);
+      return;
+    }
+    fileInput.value = '';
+    dropZone.classList.add('loaded');
+    document.getElementById('fileTitle').textContent = out.label;
+    document.getElementById('fileSub').textContent =
+      `Combined ${out.batch_count} batch(es) · ${out.pending_rows} unenriched rows → ${out.expected_output || 'S2 Excel'}`;
+    showToast(`Combined ${out.pending_rows} unenriched rows across ${out.batch_count} batch(es)!`, 'success', 3400);
+    fetchStatus();
+  } catch (e) {
+    showToast('Failed to combine selected batches.', 'error', 2800);
+  }
+}
+
+async function enrichAllUnenrichedBalance() {
+  try {
+    const qRes = await fetch('/api/queue_unenriched', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ all: true })
+    });
+    const qOut = await qRes.json();
+    if (!qRes.ok || !qOut.ok || Number(qOut.pending_rows || 0) <= 0) {
+      showToast(qOut.error || 'No unenriched balance remaining!', 'info', 2800);
+      return;
+    }
+    fileInput.value = '';
+    dropZone.classList.add('loaded');
+    document.getElementById('fileTitle').textContent = qOut.label;
+    document.getElementById('fileSub').textContent =
+      `Auto-queued ${qOut.pending_rows} unenriched rows across ${qOut.batch_count} batch(es) → ${qOut.expected_output || 'S2 Excel'}`;
+    const stRes = await fetch('/api/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const stOut = await stRes.json();
+    if (!stOut.ok) {
+      showToast(stOut.error || 'Could not start enrichment.', 'error', 3200);
+    } else {
+      showToast(`Started enriching ${qOut.pending_rows} unenriched rows → ${qOut.expected_output || 'S2 Excel'}!`, 'success', 3600);
+    }
+    fetchStatus();
+  } catch (e) {
+    showToast('Failed to start unenriched balance enrichment.', 'error', 3000);
+  }
 }
 
 async function _loadS1Payload(payload) {
@@ -2842,22 +4044,11 @@ async function _loadS1Payload(payload) {
     document.getElementById('fileTitle').textContent = out.filename;
     document.getElementById('fileSub').textContent =
       `Loaded from S1 · ${out.total_rows} rows (${out.pending_rows} ready to enrich) — click Start Enricher`;
-    const sel = document.getElementById('s1ExportSelect');
-    if (out.path) sel.value = out.path;
     showToast(`Loaded ${out.filename} — ${out.total_rows} rows (${out.pending_rows} ready to enrich)!`, 'success', 3600);
     fetchStatus();
   } catch (e) {
     showToast('Failed to load S1 export.', 'error', 3000);
   }
-}
-
-async function loadSelectedS1() {
-  const path = document.getElementById('s1ExportSelect').value;
-  if (!path) {
-    showToast('No S1 export selected.', 'warn', 2600);
-    return;
-  }
-  await _loadS1Payload({ path });
 }
 
 async function loadLatestS1() {
@@ -3173,7 +4364,28 @@ async function fetchStatus() {
     } else {
       startBtn.style.display = 'inline-flex';
       stopBtn.style.display = 'none';
-      startBtn.disabled = !data.license.valid;
+      const cs = data.chromium_setup || { ready: true };
+      const csCard = document.getElementById('chromiumSetupCard');
+      if (csCard) {
+        if (cs.ready) {
+          csCard.style.display = 'none';
+        } else {
+          csCard.style.display = 'block';
+          const pct = Math.max(5, Math.min(100, Number(cs.percent || 0)));
+          document.getElementById('chromiumPctBadge').textContent = cs.installing ? `${pct}%` : 'Action Needed';
+          document.getElementById('chromiumMsgText').textContent = cs.message || 'Downloading browser engine...';
+          document.getElementById('chromiumProgFill').style.width = `${pct}%`;
+          const errRow = document.getElementById('chromiumErrRow');
+          if (cs.error && !cs.installing) {
+            errRow.style.display = 'flex';
+            document.getElementById('chromiumErrText').textContent = cs.error;
+          } else {
+            errRow.style.display = 'none';
+          }
+        }
+      }
+      startBtn.disabled = !data.license.valid || !cs.ready;
+      startBtn.textContent = cs.ready ? 'Start Enrichment' : 'Setting up Browser Engine...';
     }
 
     const p = data.progress || { current: 0, total: 0, percent: 0, eta: '--' };
@@ -3229,6 +4441,14 @@ async function activateKey(source = 'modal') {
     fb.textContent = out.status || 'Invalid license key.';
     showToast(out.status || 'Invalid license key.', 'error', 3200);
   }
+}
+
+async function retryChromiumSetup() {
+  try {
+    await fetch('/api/install_chromium', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    showToast('Retrying automatic browser engine download...', 'info', 2800);
+    fetchStatus();
+  } catch (e) {}
 }
 
 async function startExtraction() {
@@ -3293,7 +4513,7 @@ function escapeHtml(str) {
 fetchStatus();
 refreshS1Exports(false);
 setInterval(fetchStatus, 1000);
-setInterval(() => refreshS1Exports(false), 10000);
+setInterval(() => refreshS1Exports(false), 4000);
 </script>
 </body>
 </html>
@@ -3323,7 +4543,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
         elif parsed.path == "/logo.png":
-            lp = os.path.join(BASE_DIR, "s2_icon.jpg.jpeg")
+            lp = _resource_path("s2_icon.jpg.jpeg")
             if os.path.exists(lp):
                 with open(lp, "rb") as f:
                     raw = f.read()
@@ -3336,13 +4556,27 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self.send_error(404)
         elif parsed.path == "/api/copy_gsheets":
             target_df = None
-            with state_lock:
-                if state.get("current_df") is not None:
-                    target_df = state["current_df"].copy()
-                elif state.get("latest_df") is not None:
-                    target_df = state["latest_df"].copy()
-            if target_df is None:
-                hist = sorted([fn for fn in os.listdir(EXCEL_DIR) if fn.endswith(".xlsx") and not fn.startswith("~$")], reverse=True)
+            req_file = os.path.basename((qs.get("file", [""])[0] or "").strip())
+            if req_file and os.path.isfile(os.path.join(EXCEL_DIR, req_file)):
+                target_df = pd.read_excel(os.path.join(EXCEL_DIR, req_file), dtype=str).fillna("")
+            else:
+                with state_lock:
+                    if state.get("current_df") is not None:
+                        target_df = state["current_df"].copy()
+                    elif state.get("latest_df") is not None:
+                        target_df = state["latest_df"].copy()
+            if target_df is None and os.path.isdir(EXCEL_DIR):
+                hist = sorted(
+                    [
+                        fn for fn in os.listdir(EXCEL_DIR)
+                        if fn.endswith(".xlsx")
+                        and not fn.startswith("~$")
+                        and not fn.startswith("S2_running_")
+                        and fn != "Master_Enriched.xlsx"
+                    ],
+                    key=lambda x: os.path.getmtime(os.path.join(EXCEL_DIR, x)),
+                    reverse=True,
+                )
                 if hist:
                     target_df = pd.read_excel(os.path.join(EXCEL_DIR, hist[0]), dtype=str).fillna("")
             if target_df is None:
@@ -3352,7 +4586,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             lines = []
             for row_vals in target_df.itertuples(index=False):
                 out_cells = []
-                for idx_c, raw_v in enumerate(row_vals[:7]):
+                for idx_c, raw_v in enumerate(row_vals[:9]):
                     v = "" if raw_v is None else str(raw_v).strip()
                     if v.lower() == "nan":
                         v = ""
@@ -3365,12 +4599,31 @@ class RequestHandler(BaseHTTPRequestHandler):
                     out_cells.append(v)
                 lines.append("\t".join(out_cells))
             self._send_json({"ok": True, "tsv": "\n".join(lines), "count": len(lines)})
+        elif parsed.path == "/health":
+            self._send_json({
+                "ok": True,
+                "app": "S2",
+                "port": PORT,
+                "is_running": state["is_running"],
+                "cache_ready": _s1_cache_ready[0],
+            })
         elif parsed.path == "/api/s1_exports":
             self._send_json({"ok": True, "files": list_s1_exports()})
+        elif parsed.path == "/api/enrichment_summary":
+            self._send_json(compute_enrichment_summary())
         elif parsed.path == "/api/status":
             history_files = []
             if os.path.exists(EXCEL_DIR):
-                history_files = sorted([fn for fn in os.listdir(EXCEL_DIR) if fn.endswith(".xlsx") and not fn.startswith("~$")], reverse=True)
+                history_files = sorted(
+                    [
+                        fn for fn in os.listdir(EXCEL_DIR)
+                        if fn.endswith(".xlsx")
+                        and not fn.startswith("~$")
+                        and not fn.startswith("S2_running_")
+                        and fn != "Master_Enriched.xlsx"
+                    ],
+                    key=lambda x: -os.path.getmtime(os.path.join(EXCEL_DIR, x)),
+                )
             self._send_json({
                 "is_running": state["is_running"],
                 "is_paused": state["is_paused"],
@@ -3380,6 +4633,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "logs": list(state["logs"]),
                 "progress": state["progress"],
                 "license": verify_license(),
+                "chromium_setup": dict(chromium_setup_state),
+                "is_frozen": _IS_FROZEN,
                 "history": history_files,
                 "uploaded_name": state.get("display_filename") or "",
                 "version": _load_version_info().get("version", "1.0.0"),
@@ -3415,6 +4670,39 @@ class RequestHandler(BaseHTTPRequestHandler):
                 with open(LICENSE_FILE, "w", encoding="utf-8") as f:
                     f.write(key_str)
             self._send_json(res)
+        elif parsed.path == "/api/queue_unenriched":
+            length = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+            sel_paths = body.get("paths") or body.get("filenames") or None
+            if body.get("all"):
+                sel_paths = None
+            comb_df, matched_files = build_combined_unenriched_df(selected_paths=sel_paths)
+            pending_n = len(comb_df)
+            if pending_n <= 0:
+                self._send_json({"ok": False, "error": "No unenriched rows remaining in selection."}, 404)
+                return
+            label = (
+                matched_files[0]
+                if len(matched_files) == 1
+                else f"Combined {len(matched_files)} Batches ({pending_n} unenriched)"
+            )
+            expected_out = build_s2_output_filename(matched_files, pending_n, pending_n)
+            with state_lock:
+                state["queued_df"] = comb_df
+                state["queued_label"] = label
+                state["queued_filenames"] = list(matched_files)
+                state["uploaded_filename"] = None
+                state["display_filename"] = label
+            add_log(f"Queued {pending_n} unenriched rows across {len(matched_files)} batch(es) -> {expected_out}")
+            self._send_json({
+                "ok": True,
+                "label": label,
+                "expected_output": expected_out,
+                "total_rows": pending_n,
+                "pending_rows": pending_n,
+                "batch_count": len(matched_files),
+                "filenames": matched_files,
+            })
         elif parsed.path == "/api/load_s1":
             length = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
@@ -3422,7 +4710,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             if body.get("latest"):
                 exports = list_s1_exports(limit=1)
                 if not exports:
-                    self._send_json({"ok": False, "error": "No S1_*.xlsx exports found."}, 404)
+                    self._send_json({"ok": False, "error": "No S1 batch exports found."}, 404)
                     return
                 target_path = exports[0]["path"]
             else:
@@ -3438,6 +4726,9 @@ class RequestHandler(BaseHTTPRequestHandler):
                 return
             fn = os.path.basename(target_path)
             with state_lock:
+                state["queued_df"] = None
+                state["queued_label"] = ""
+                state["queued_filenames"] = []
                 state["uploaded_filename"] = target_path
                 state["display_filename"] = fn
             add_log(f"Loaded S1 export: {fn} ({total_rows} rows, {pending_rows} ready to enrich).")
@@ -3465,6 +4756,9 @@ class RequestHandler(BaseHTTPRequestHandler):
                         with open(filepath, "wb") as f:
                             f.write(part.get_payload(decode=True))
                         with state_lock:
+                            state["queued_df"] = None
+                            state["queued_label"] = ""
+                            state["queued_filenames"] = []
                             state["uploaded_filename"] = filepath
                             state["display_filename"] = safe_fn
                         add_log(f"Uploaded Excel sheet: {safe_fn}")
@@ -3475,34 +4769,36 @@ class RequestHandler(BaseHTTPRequestHandler):
             if not verify_license()["valid"]:
                 self._send_json({"ok": False, "error": "Active subscription required."}, 403)
                 return
-            if not state["uploaded_filename"] or not os.path.exists(state["uploaded_filename"]):
-                self._send_json({"ok": False, "error": "Please choose Excel file first."}, 400)
-                return
             with state_lock:
                 if state["is_running"]:
                     self._send_json({"ok": False, "error": "Already running."})
                     return
+                q_df = state.get("queued_df")
+                q_lbl = str(state.get("queued_label") or "")
+                q_files = list(state.get("queued_filenames") or [])
+                up_fn = state.get("uploaded_filename")
+                if q_df is None and (not up_fn or not os.path.exists(up_fn)):
+                    self._send_json({"ok": False, "error": "Please choose Excel file or click Enrich All Unenriched Balance."}, 400)
+                    return
                 state["is_running"] = True
                 state["stop_requested"] = False
-            threading.Thread(target=extraction_worker, args=(state["uploaded_filename"],), daemon=True).start()
+            if q_df is not None:
+                threading.Thread(target=extraction_worker, kwargs={"queued_df": q_df.copy(), "queue_label": q_lbl, "source_filenames": q_files}, daemon=True).start()
+            else:
+                threading.Thread(target=extraction_worker, kwargs={"filepath": up_fn}, daemon=True).start()
             self._send_json({"ok": True})
         elif parsed.path == "/api/stop":
             play_ding()
             with state_lock:
                 state["stop_requested"] = True
-                state["is_running"] = False
-                # Instantly save and open Excel on stop
-                if state["current_output_file"] and state["current_df"] is not None:
-                    try:
-                        save_enriched_excel(state["current_df"], state["current_output_file"])
-                        open_path_os(state["current_output_file"])
-                        add_log(f"Stopped & opened: {os.path.basename(state['current_output_file'])}")
-                    except Exception:
-                        pass
+            add_log("Stop requested — finalizing partial S2 Excel output...")
             self._send_json({"ok": True})
         elif parsed.path == "/api/open_folder":
             open_path_os(EXCEL_DIR)
             self._send_json({"ok": True})
+        elif parsed.path == "/api/install_chromium":
+            _ensure_playwright_chromium_async()
+            self._send_json({"ok": True, "chromium_setup": dict(chromium_setup_state)})
         elif parsed.path == "/api/apply_update":
             length = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
@@ -3511,8 +4807,79 @@ class RequestHandler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
-if __name__ == "__main__":
+def _is_port_listening_local(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.35)
+    try:
+        return s.connect_ex(("127.0.0.1", int(port))) == 0
+    finally:
+        s.close()
+
+def _open_standalone_ui_window(port):
+    url = f"http://127.0.0.1:{port}"
+    prof = os.path.join(BASE_DIR, ".app_ui_profile")
+    try:
+        os.makedirs(prof, exist_ok=True)
+    except Exception:
+        pass
+    try:
+        if sys.platform == "darwin":
+            for bpath in (
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            ):
+                if os.path.exists(bpath):
+                    subprocess.Popen(
+                        [bpath, f"--app={url}", f"--user-data-dir={prof}", "--window-size=560,790", "--window-position=600,40", "--no-first-run"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    return
+            subprocess.Popen(["open", url])
+            return
+        elif sys.platform.startswith("win"):
+            pf86 = os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")
+            pf = os.environ.get("PROGRAMFILES", r"C:\Program Files")
+            lad = os.environ.get("LOCALAPPDATA", "")
+            for bpath in (
+                os.path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+                os.path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+                os.path.join(lad, "Microsoft", "Edge", "Application", "msedge.exe"),
+                os.path.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+                os.path.join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+                os.path.join(lad, "Google", "Chrome", "Application", "chrome.exe"),
+            ):
+                if bpath and os.path.exists(bpath):
+                    subprocess.Popen(
+                        [bpath, f"--app={url}", f"--user-data-dir={prof}", "--window-size=560,800", "--window-position=600,30", "--no-first-run", "--no-default-browser-check"],
+                        creationflags=0x08000000,
+                    )
+                    return
+            webbrowser.open(url)
+            return
+        webbrowser.open(url)
+    except Exception:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+
+def run_app():
+    _seed_frozen_defaults()
+    _ensure_playwright_chromium_async()
+    if _IS_FROZEN and _is_port_listening_local(PORT):
+        _open_standalone_ui_window(PORT)
+        return
+    threading.Thread(target=_warm_s1_caches_background, daemon=True).start()
     server = ThreadedHTTPServer(("127.0.0.1", PORT), RequestHandler)
     _active_http_server[0] = server
     print(f"Enricher Server running on http://127.0.0.1:{PORT}", flush=True)
+    if _IS_FROZEN:
+        def _launch_ui():
+            time.sleep(0.45)
+            _open_standalone_ui_window(PORT)
+        threading.Thread(target=_launch_ui, daemon=True).start()
     server.serve_forever()
+
+if __name__ == "__main__":
+    run_app()

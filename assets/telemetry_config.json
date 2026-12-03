@@ -1,0 +1,9 @@
+{
+  "enabled": true,
+  "telegram_enabled": false,
+  "bot_username": "",
+  "bot_token": "",
+  "chat_id": "",
+  "local_fleet_url": "http://127.0.0.1:8777/api/telemetry",
+  "cloud_webhook_url": "https://script.google.com/macros/s/AKfycbywga2nb4MPcvzzYh10_8til5EBw0tp2N2MmCYcFpAfOxPsUquNGCafSOo9c7pbn0LL/exec"
+}

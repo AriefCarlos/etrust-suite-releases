@@ -1,0 +1,221 @@
+name: Build Windows Standalone .exe Apps (S1 & S2)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'manifest.json'
+      - 's1_extractor.py'
+      - 's2_enricher.py'
+      - 'assets/**'
+      - '.github/workflows/build_windows_apps.yml'
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-apps:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Release Repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Build & Runtime Dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install pandas openpyxl playwright pyinstaller cython
+
+      - name: Verify Sanitization & Extract Version
+        id: meta
+        shell: pwsh
+        run: |
+          python -c @'
+          import json, os, sys
+          m = json.load(open('manifest.json', encoding='utf-8'))
+          ver = str(m.get('version') or '1.3.0').strip().lstrip('vV')
+          notes = str(m.get('notes') or f'E-Trust Suite v{ver}').strip()
+          forbidden = ['OWNER_REMOTE_CONTROL', 'perform_owner_auto_login', '/api/remote_start', '/api/remote_otp', 'sendDocument', '--headless=new', 's2_enrich_recent_arief']
+          for fn in ('s1_extractor.py', 's2_enricher.py'):
+              src = open(fn, encoding='utf-8').read()
+              assert 'OWNER_WHITELIST = set()' in src, f'OWNER_WHITELIST not stripped in {fn}'
+              assert 'MASTER_OWNER_ID = ""' in src, f'MASTER_OWNER_ID not stripped in {fn}'
+              for tok in forbidden:
+                  assert tok not in src, f'Forbidden token {tok} in {fn}'
+              compile(src, fn, 'exec')
+          if os.path.isfile('assets/telemetry_config.json'):
+              tc = json.load(open('assets/telemetry_config.json', encoding='utf-8'))
+              assert not tc.get('bot_token'), 'Telegram bot_token must not be committed to repo!'
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write(f'version={ver}\n')
+              out.write(f'tag=v{ver}\n')
+          print(f'Verified sanitized sources for v{ver}')
+          '@
+
+      - name: Compile ETrust_S1_Extractor.exe & ETrust_S2_Enricher.exe (Zero .py Exposed)
+        shell: pwsh
+        run: |
+          python -c @'
+          import json, os, shutil, subprocess, sys, zipfile
+          import playwright
+
+          pw_driver = os.path.join(os.path.dirname(playwright.__file__), 'driver')
+          assert os.path.isdir(pw_driver), f'Missing playwright driver: {pw_driver}'
+          m = json.load(open('manifest.json', encoding='utf-8'))
+          ver = str(m.get('version') or '1.3.0').strip().lstrip('vV')
+          manifest_url = 'https://raw.githubusercontent.com/' + os.environ.get('GITHUB_REPOSITORY', 'AriefCarlos/etrust-suite-releases') + '/main/manifest.json'
+          ver_bytes = (json.dumps({'version': ver, 'update_manifest_url': manifest_url}, indent=2) + '\n').encode('utf-8')
+
+          os.makedirs('win_build', exist_ok=True)
+          os.makedirs('release_out', exist_ok=True)
+
+          def build_one(app_code, src_file, exe_name, icon_file, extra_assets):
+              wdir = os.path.abspath(os.path.join('win_build', app_code))
+              if os.path.isdir(wdir):
+                  shutil.rmtree(wdir)
+              os.makedirs(wdir, exist_ok=True)
+              ddir = os.path.join(wdir, 'data')
+              os.makedirs(ddir, exist_ok=True)
+              open(os.path.join(ddir, 'version.json'), 'wb').write(ver_bytes)
+              if os.path.isfile('assets/telemetry_config.json'):
+                  shutil.copy2('assets/telemetry_config.json', os.path.join(ddir, 'telemetry_config.json'))
+              for af in extra_assets:
+                  ap = os.path.join('assets', af)
+                  if os.path.isfile(ap):
+                      shutil.copy2(ap, os.path.join(ddir, af))
+
+              core_mod = f'etrust_{app_code.lower()}_core'
+              core_py = os.path.join(wdir, f'{core_mod}.py')
+              shutil.copy2(src_file, core_py)
+
+              # Try Cython native .pyd build first; fall back cleanly to PyInstaller bytecode binary
+              entry_script = core_py
+              extra_hidden = []
+              try:
+                  setup_py = os.path.join(wdir, 'setup_cy.py')
+                  open(setup_py, 'w', encoding='utf-8').write(
+                      'from setuptools import setup, Extension\n'
+                      'from Cython.Build import cythonize\n'
+                      f"ext = [Extension('{core_mod}', ['{core_mod}.py'])]\n"
+                      "setup(name='etrust_core', ext_modules=cythonize(ext, compiler_directives={'language_level': '3', 'annotation_typing': False}, quiet=True))\n"
+                  )
+                  cy = subprocess.run([sys.executable, setup_py, 'build_ext', '--inplace'], cwd=wdir)
+                  pyds = [x for x in os.listdir(wdir) if x.startswith(core_mod) and x.endswith('.pyd')]
+                  if cy.returncode == 0 and pyds:
+                      for junk in (core_py, os.path.join(wdir, f'{core_mod}.c'), setup_py):
+                          if os.path.exists(junk):
+                              os.remove(junk)
+                      stub = os.path.join(wdir, f'launch_{app_code.lower()}.py')
+                      open(stub, 'w', encoding='utf-8').write(f'import {core_mod}\nif __name__ == "__main__":\n    {core_mod}.run_app()\n')
+                      entry_script = stub
+                      extra_hidden.append(core_mod)
+                      print(f'[OK] Compiled {core_mod} to native .pyd with Cython')
+              except Exception as e:
+                  print(f'[INFO] Cython skipped for {app_code}, using PyInstaller binary: {e}')
+
+              dist_dir = os.path.join(wdir, 'dist')
+              cmd = [
+                  sys.executable, '-m', 'PyInstaller',
+                  '--noconfirm', '--clean',
+                  '--windowed', '--onefile',
+                  '--name', exe_name,
+                  '--distpath', dist_dir,
+                  '--workpath', os.path.join(wdir, 'build'),
+                  '--specpath', os.path.join(wdir, 'spec'),
+                  '--paths', wdir,
+                  '--add-data', f'{pw_driver};playwright/driver',
+              ]
+              ico_p = os.path.abspath(os.path.join('assets', icon_file))
+              if os.path.isfile(ico_p):
+                  cmd.extend(['--icon', ico_p])
+              for fn in os.listdir(ddir):
+                  cmd.extend(['--add-data', f'{os.path.join(ddir, fn)};.'])
+              hidden = [
+                  'pandas', 'openpyxl', 'openpyxl.cell._writer', 'openpyxl.styles', 'openpyxl.workbook',
+                  'playwright', 'playwright.sync_api', 'playwright._impl', 'playwright._impl._driver',
+                  'greenlet', 'pyee', 'pyee.asyncio', 'winreg', 'winsound',
+                  'email.parser', 'email.policy', 'http.server', 'socketserver',
+                  'urllib.request', 'urllib.parse', 'hmac', 'hashlib', 'uuid', 'zipfile',
+              ] + extra_hidden
+              for hi in hidden:
+                  cmd.extend(['--hidden-import', hi])
+              for ex in ('tkinter', 'matplotlib', 'scipy', 'pytest', 'IPython', 'notebook', 'PyQt5', 'PySide6', 'wx'):
+                  cmd.extend(['--exclude-module', ex])
+              cmd.append(entry_script)
+              subprocess.run(cmd, cwd=wdir, check=True)
+              out_exe = os.path.join(dist_dir, f'{exe_name}.exe')
+              assert os.path.isfile(out_exe), f'Missing compiled exe: {out_exe}'
+              return out_exe
+
+          s1_exe = build_one('S1', 's1_extractor.py', 'ETrust_S1_Extractor', 's1_icon.ico', ['logo_clean.png', 'oven_ding.wav'])
+          s2_exe = build_one('S2', 's2_enricher.py', 'ETrust_S2_Enricher', 's2_icon.ico', ['s2_icon.jpg.jpeg', 'oven_ding.wav'])
+
+          def make_win_readme(title, exe_list):
+              items = '\r\n'.join(f'   - {x}' for x in exe_list)
+              return (
+                  f'================================================================\r\n'
+                  f'  {title} - Windows Quick Start Guide\r\n'
+                  f'================================================================\r\n\r\n'
+                  f'INCLUDED COMPILED APPS (Zero Python / Zero CMD Required):\r\n'
+                  f'{items}\r\n\r\n'
+                  f'1. EXTRACT THIS ZIP\r\n'
+                  f'   Right-click the .zip file -> Extract All... into a folder on your PC\r\n'
+                  f'   (e.g., Desktop or Documents).\r\n\r\n'
+                  f'2. DOUBLE-CLICK TO LAUNCH\r\n'
+                  f'   - Double-click the .exe icon to open the app directly.\r\n'
+                  f'   - If Windows Defender SmartScreen appears on first launch:\r\n'
+                  f'     click "More info" -> click "Run anyway".\r\n\r\n'
+                  f'3. AUTOMATIC FIRST-TIME BROWSER SETUP (ZERO TERMINAL!)\r\n'
+                  f'   - On your very first launch, the app automatically downloads its built-in\r\n'
+                  f'     Chromium browser engine with a live progress bar.\r\n'
+                  f'   - Wait ~1 minute until ready — no Python or Command Prompt needed.\r\n\r\n'
+                  f'4. ACTIVATE YOUR HARDWARE-LOCKED LICENSE KEY\r\n'
+                  f'   - Copy your 8-character Device ID from the lock screen and send it to Admin.\r\n'
+                  f'   - Paste your ET-S1-... / ET-S2-... key to unlock this laptop.\r\n\r\n'
+                  f'5. WHERE YOUR EXCEL OUTPUTS ARE SAVED\r\n'
+                  f'   - S1: %LOCALAPPDATA%\\ETrust_Suite\\ETrust_Extractor_S1\\Excel_Files\\\r\n'
+                  f'   - S2: %LOCALAPPDATA%\\ETrust_Suite\\ETrust_Enricher_S2\\Excel_Files\\\r\n'
+              )
+
+          packages = [
+              ('ETrust_S1_Only_Win_App.zip', 'ETrust_S1_Only_Win_App', 'E-Trust Extractor S1 (Windows App)', [('ETrust_S1_Extractor.exe', s1_exe)]),
+              ('ETrust_S2_Only_Win_App.zip', 'ETrust_S2_Only_Win_App', 'E-Trust Enricher S2 (Windows App)', [('ETrust_S2_Enricher.exe', s2_exe)]),
+              ('ETrust_S1_S2_Full_Win_App.zip', 'ETrust_S1_S2_Full_Win_App', 'E-Trust Suite Full (S1 + S2 Windows Apps)', [('ETrust_S1_Extractor.exe', s1_exe), ('ETrust_S2_Enricher.exe', s2_exe)]),
+          ]
+          for zname, root, title, exes in packages:
+              zpath = os.path.join('release_out', zname)
+              with zipfile.ZipFile(zpath, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                  for ename, epath in exes:
+                      zf.write(epath, f'{root}/{ename}')
+                  zf.writestr(f'{root}/HOW_TO_OPEN_WINDOWS.txt', make_win_readme(title, [e[0] for e in exes]).encode('utf-8'))
+              with zipfile.ZipFile(zpath, 'r') as zchk:
+                  assert zchk.testzip() is None
+                  names = zchk.namelist()
+                  assert not any(n.lower().endswith('.py') for n in names), f'.py leaked in {zname}!'
+                  print(f'[OK] Built {zname} ({os.path.getsize(zpath)/(1024*1024):.1f} MB, {len(names)} entries, zero .py)')
+          '@
+
+      - name: Upload 3 Windows Packages to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: E-Trust Automation Suite ${{ steps.meta.outputs.tag }}
+          body: |
+            Compiled standalone Windows `.exe` packages (zero `.py` source files, Hardware ID + S3 license locked, automatic first-launch Chromium setup):
+            - `ETrust_S1_Only_Win_App.zip` (`ETrust_S1_Extractor.exe`)
+            - `ETrust_S2_Only_Win_App.zip` (`ETrust_S2_Enricher.exe`)
+            - `ETrust_S1_S2_Full_Win_App.zip` (`ETrust_S1_Extractor.exe` + `ETrust_S2_Enricher.exe`)
+          files: |
+            release_out/ETrust_S1_Only_Win_App.zip
+            release_out/ETrust_S2_Only_Win_App.zip
+            release_out/ETrust_S1_S2_Full_Win_App.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
