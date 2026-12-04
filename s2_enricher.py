@@ -1563,8 +1563,79 @@ def _save_s2_temp_progress(df, temp_filepath):
     os.replace(tmp_p, temp_filepath)
     return len(en_df)
 
+DEFAULT_MASTER_SHEET_ID = "1SrY3SkD8TYONI0qAG9_OlvZG2ZXL6IQ0LK2101_p10o"
+
+def _push_s2_batch_to_master_sheet(en_df, final_name, source_filenames=None):
+    """Automatically push completed S2 enriched rows (A:G + metadata) to EXTRACTED CD MASTER via S3 -> Cloud Relay."""
+    if en_df is None or len(en_df) == 0:
+        return
+    rows_payload = []
+    for _, r in en_df.iterrows():
+        cid = str(r.iloc[0] if len(r) > 0 else "").strip().lstrip("'")
+        if not cid or cid.lower() == "nan":
+            continue
+        vals = []
+        for c_i in range(7):
+            v = str(r.iloc[c_i] if c_i < len(r) else "").strip()
+            if v.lower() == "nan":
+                v = ""
+            if v.startswith("'"):
+                v = v[1:].strip()
+            vals.append(v)
+        rows_payload.append(vals)
+    if not rows_payload:
+        return
+
+    # Infer batch label (e.g., Batch11, Batch6-8) and date from output filename or DataFrame
+    fn = os.path.basename(str(final_name or ""))
+    mb = re.search(r"(Batch\d+(?:[-+]\d+)*)", fn, flags=re.IGNORECASE)
+    batch_label = mb.group(1) if mb else ""
+    if not batch_label and "Batch" in en_df.columns:
+        bvals = [str(x).strip() for x in en_df["Batch"].dropna().tolist() if str(x).strip()]
+        if bvals:
+            batch_label = bvals[0]
+    if not batch_label:
+        batch_label = "S2Batch"
+    md = re.search(r"(\d{4}-\d{2}-\d{2})", fn)
+    date_str = md.group(1) if md else datetime.now().strftime("%Y-%m-%d")
+    who_name = _resolve_first_name() or _infer_owner_from_filename(fn) or "Agent"
+
+    def _w():
+        try:
+            cfg = _load_telemetry_config()
+            local_url = (cfg.get("local_fleet_url") or "http://127.0.0.1:8777/api/telemetry").strip()
+            s3_base = local_url.split("/api/telemetry")[0] if "/api/telemetry" in local_url else "http://127.0.0.1:8777"
+            payload = {
+                "action": "ingest_batch_to_master",
+                "sheet_id": DEFAULT_MASTER_SHEET_ID,
+                "relay_secret": cfg.get("relay_secret") or DEFAULT_RELAY_SECRET,
+                "batch_label": batch_label,
+                "date": date_str,
+                "type": "Enrich",
+                "who": who_name,
+                "filename": fn,
+                "device_id": DEVICE_ID,
+                "rows": rows_payload,
+            }
+            res = _post_json_safe(f"{s3_base}/api/master/ingest_batch", payload, timeout=60.0, log_errors=False)
+            if not (isinstance(res, dict) and res.get("ok")):
+                cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
+                if cloud_url.startswith(("http://", "https://")):
+                    res = _post_json_safe(cloud_url, payload, timeout=60.0, log_errors=True, label="MasterSheetS2Sync", retries=1)
+            if isinstance(res, dict) and res.get("ok"):
+                add_log(
+                    f"☁️ Synced {batch_label} ({len(rows_payload)} enriched rows) to EXTRACTED CD MASTER: "
+                    f"{res.get('replaced_in_sheet', 0)} updated in SHEET, +{res.get('added_to_sheet', 0)} appended, "
+                    f"{res.get('routed_to_duplicates', 0)} Duplicates, archived to S2 tab."
+                )
+            elif isinstance(res, dict) and res.get("error"):
+                add_log(f"⚠️ Master Sheet S2 sync note: {str(res.get('error'))[:160]}")
+        except Exception as e:
+            add_log(f"⚠️ Master Sheet S2 sync skipped: {e}")
+    threading.Thread(target=_w, daemon=True).start()
+
 def _finalize_s2_run_excel(df, source_filenames, total_target, temp_filepath=""):
-    """Write the run's final clean S2_...xlsx (or _Partial.xlsx), remove temp file, and update latest state."""
+    """Write the run's final clean S2_...xlsx (or _Partial.xlsx), remove temp file, push to Master Sheet, and update latest state."""
     en_df = _extract_enriched_rows_df(df)
     if temp_filepath and os.path.basename(temp_filepath).startswith("S2_running_") and os.path.isfile(temp_filepath):
         try:
@@ -1583,6 +1654,7 @@ def _finalize_s2_run_excel(df, source_filenames, total_target, temp_filepath="")
     with state_lock:
         state["latest_df"] = en_df.copy()
         state["latest_output_file"] = final_path
+    _push_s2_batch_to_master_sheet(en_df, final_name, source_filenames=source_filenames)
     return final_path, final_name, len(en_df)
 
 def _infer_owner_from_filename(filename):

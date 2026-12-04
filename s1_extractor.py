@@ -1952,10 +1952,89 @@ def _record_ids_to_global_registry(records, batch_num, excel_filename, date_str)
             if not (isinstance(res, dict) and res.get("ok")):
                 cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
                 if cloud_url.startswith(("http://", "https://")):
-                    payload["ids"] = [x["customer_id"] for x in id_items[:500]]
+                    payload["ids"] = [x["customer_id"] for x in id_items[:2000]]
                     _post_json_safe(cloud_url, payload, timeout=15.0, log_errors=False)
         except Exception:
             pass
+    threading.Thread(target=_w, daemon=True).start()
+
+DEFAULT_MASTER_SHEET_ID = "1SrY3SkD8TYONI0qAG9_OlvZG2ZXL6IQ0LK2101_p10o"
+
+def _send_info_only_excel_dup_check(start_num, end_num, session_code):
+    """Non-blocking info-only check against S3's rebuilt historical Excel index (never blocks or pauses S1)."""
+    def _w():
+        try:
+            cfg = _load_telemetry_config()
+            local_url = (cfg.get("local_fleet_url") or "http://127.0.0.1:8777/api/telemetry").strip()
+            s3_base = local_url.split("/api/telemetry")[0] if "/api/telemetry" in local_url else "http://127.0.0.1:8777"
+            teammate_nm = _resolve_teammate_name(DEVICE_ID) or _resolve_first_name()
+            _post_json_safe(
+                f"{s3_base}/api/registry/info_check_range",
+                {
+                    "start_id": int(start_num),
+                    "end_id": int(end_num),
+                    "device_id": DEVICE_ID,
+                    "teammate_name": teammate_nm,
+                    "session_code": str(session_code or ""),
+                },
+                timeout=4.0,
+                log_errors=False,
+            )
+        except Exception:
+            pass
+    threading.Thread(target=_w, daemon=True).start()
+
+def _push_s1_batch_to_master_sheet(records, batch_label, date_str, who_name, excel_filename):
+    """Automatically push completed S1 batch rows (A:G + metadata) to EXTRACTED CD MASTER via S3 -> Cloud Relay."""
+    if not records:
+        return
+    rows_payload = []
+    for r in records:
+        cid = str(r.get("Customer ID") or "").strip()
+        if not cid:
+            continue
+        rows_payload.append([
+            cid,
+            str(r.get("Order Number") or "").strip(),
+            str(r.get("Customer Name") or "").strip(),
+            str(r.get("NRIC") or "").strip(),
+            str(r.get("Product") or "").strip(),
+            "",
+            "",
+        ])
+    if not rows_payload:
+        return
+    def _w():
+        try:
+            cfg = _load_telemetry_config()
+            local_url = (cfg.get("local_fleet_url") or "http://127.0.0.1:8777/api/telemetry").strip()
+            s3_base = local_url.split("/api/telemetry")[0] if "/api/telemetry" in local_url else "http://127.0.0.1:8777"
+            payload = {
+                "action": "ingest_batch_to_master",
+                "sheet_id": DEFAULT_MASTER_SHEET_ID,
+                "relay_secret": cfg.get("relay_secret") or DEFAULT_RELAY_SECRET,
+                "batch_label": str(batch_label or "Batch"),
+                "date": str(date_str or datetime.now().strftime("%Y-%m-%d")),
+                "type": "Extract",
+                "who": str(who_name or _resolve_first_name()),
+                "filename": str(excel_filename or ""),
+                "device_id": DEVICE_ID,
+                "rows": rows_payload,
+            }
+            res = _post_json_safe(f"{s3_base}/api/master/ingest_batch", payload, timeout=60.0, log_errors=False)
+            if not (isinstance(res, dict) and res.get("ok")):
+                cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
+                if cloud_url.startswith(("http://", "https://")):
+                    res = _post_json_safe(cloud_url, payload, timeout=60.0, log_errors=True, label="MasterSheetS1Sync", retries=1)
+            if isinstance(res, dict) and res.get("ok"):
+                add_log(
+                    f"☁️ Synced {batch_label} ({len(rows_payload)} rows) to EXTRACTED CD MASTER: "
+                    f"+{res.get('added_to_sheet', 0)} SHEET, {res.get('routed_to_duplicates', 0)} Duplicates, archived to S1 tab."
+                )
+            elif isinstance(res, dict) and res.get("error"):
+                add_log(f"⚠️ Master Sheet sync note: {str(res.get('error'))[:160]}")
+        except Exception as e:
+            add_log(f"⚠️ Master Sheet sync skipped: {e}")
     threading.Thread(target=_w, daemon=True).start()
 
 def _emit_duplicate_summary_once(session_code, range_label, skipped_count, new_saved_count, existing_batches, sample_skipped_ids, output_filename=""):
@@ -2642,78 +2721,15 @@ def extraction_worker(start_num, count, force_bypass=False):
         state["status_mode"] = ""
         state["status_alert"] = ""
         state["current_records"] = []
-        if force_bypass:
-            state["duplicate_summary"] = None
+        state["duplicate_summary"] = None
     with _telemetry_lock:
         _last_live_emit[0] = 0.0
         _pending_recent_ids.clear()
 
-    # v1.4.0 Default Mode: 100% Automatic Duplicate Auto-Skip (no approval needed!)
-    skipped_dups = {}
-    existing_batches = []
-    sample_skipped_ids = []
-    if force_bypass:
-        target_nums = [start_num + k for k in range(count)]
-        add_log(f"🔓 Force Bypass Approved: Extracting all {len(target_nums)} IDs ({range_label}) including duplicates...")
-    else:
-        chk = _check_range_global_registry(start_num, end_num)
-        skipped_dups = chk.get("existing_ids") or {}
-        existing_batches = chk.get("existing_batches") or []
-        target_nums = [int(x) for x in (chk.get("new_ids") or []) if str(x).isdigit()]
-        sample_skipped_ids = [
-            {
-                "customer_id": cid,
-                "batch_label": info.get("batch_label", ""),
-                "excel_filename": info.get("excel_filename", ""),
-                "extractor_name": info.get("extractor_name", ""),
-            }
-            for cid, info in list(skipped_dups.items())[:30]
-        ]
-        if skipped_dups:
-            batch_list_txt = ", ".join(
-                f"{eb.get('batch_label', 'Batch')} ({eb.get('count', 0)})" for eb in existing_batches[:6]
-            ) or "Global Registry"
-            dup_banner = {
-                "start_num": start_num,
-                "end_num": end_num,
-                "count": count,
-                "requested_range": range_label,
-                "skipped_count": len(skipped_dups),
-                "new_count": len(target_nums),
-                "existing_batches": existing_batches[:10],
-                "all_duplicates": (len(target_nums) == 0),
-                "message": (
-                    f"All {len(skipped_dups)} ID(s) in {range_label} already exist in {batch_list_txt}. Skipped launching Chrome & avoided empty 0rows.xlsx."
-                    if len(target_nums) == 0
-                    else f"Auto-skipped {len(skipped_dups)} duplicate ID(s) already in {batch_list_txt} — extracting {len(target_nums)} new ID(s)."
-                ),
-            }
-            with state_lock:
-                state["duplicate_summary"] = dup_banner
-            if len(target_nums) == 0:
-                add_log(f"⏭️ 100% duplicates detected ({len(skipped_dups)}/{count} IDs already exist in {batch_list_txt}).")
-                add_log("🛡️ Skipping Chrome launch and empty 0rows.xlsx generation. Click '⚠️ Force Bypass' if you intentionally want to re-extract.")
-                with state_lock:
-                    state["status_mode"] = "completed"
-                    state["status_alert"] = f"Skipped {len(skipped_dups)} duplicates (already in {batch_list_txt}) — 0 new IDs."
-                    state["is_running"] = False
-                    state["is_paused"] = False
-                    state["stop_requested"] = False
-                update_prog(count, count, 0)
-                _emit_duplicate_summary_once(
-                    session_code=session_code,
-                    range_label=range_label,
-                    skipped_count=len(skipped_dups),
-                    new_saved_count=0,
-                    existing_batches=existing_batches,
-                    sample_skipped_ids=sample_skipped_ids,
-                    output_filename="",
-                )
-                return
-            add_log(f"⏭️ Auto-skipping {len(skipped_dups)} already-extracted duplicate ID(s) in {batch_list_txt} — extracting {len(target_nums)} new ID(s)...")
-        else:
-            with state_lock:
-                state["duplicate_summary"] = None
+    # v1.5.0 Normal Unblocked Extraction: always extract the full requested start_id -> end_id range
+    # without pausing, waiting for approval, or skipping ranges. Fire 1 non-blocking info-only Excel check to S3.
+    target_nums = [start_num + k for k in range(count)]
+    _send_info_only_excel_dup_check(start_num, end_num, session_code)
 
     total_work = len(target_nums)
     emit_telemetry(
@@ -2722,7 +2738,7 @@ def extraction_worker(start_num, count, force_bypass=False):
         send_telegram=True, session_code=session_code,
         range_start=start_num, range_end=end_num,
         range_warned=True,
-        auto_skip_mode=not force_bypass,
+        auto_skip_mode=True,
     )
 
     # Background 10-second heartbeat + 4-second remote command poller (stays active even during login/MFA)
@@ -3005,12 +3021,14 @@ def extraction_worker(start_num, count, force_bypass=False):
 
                     # -------------------------------------------------------------
                     # STEP G & STEP H: ROW 1 ONLY UNDER 'Branch Code' -> 'HS Basic Info'
+                    # Bounded retry (max 3 attempts) + strict AUIGrid cell check so empty/no-customer-ID rows NEVER loop!
                     # -------------------------------------------------------------
                     popup_page = None
                     popup_frame = None
                     is_sep_win = False
+                    grid_status = "NO_DATA"
 
-                    while True:
+                    for _pop_attempt in range(3):
                         _check_watchdog_and_crash(current_str)
                         with state_lock:
                             if state["stop_requested"]:
@@ -3021,7 +3039,7 @@ def extraction_worker(start_num, count, force_bypass=False):
                             document.querySelectorAll('[data-s1a-branch-row1]').forEach(e => e.removeAttribute('data-s1a-branch-row1'));
 
                             const bodyText = (document.body.innerText || '').toLowerCase();
-                            if (bodyText.includes('no data to display')) {
+                            if (bodyText.includes('no data to display') || bodyText.includes('no data found') || bodyText.includes('no record found')) {
                                 return 'NO_DATA';
                             }
 
@@ -3039,12 +3057,14 @@ def extraction_worker(start_num, count, force_bypass=False):
 
                             if (branchHeader) {
                                 const hRect = branchHeader.getBoundingClientRect();
-                                const bodyCells = Array.from(document.querySelectorAll('.aui-grid-body-panel td, .aui-grid-body-panel div.aui-grid-cell, table tbody td'));
+                                const bodyCells = Array.from(document.querySelectorAll('.aui-grid-body-panel td, .aui-grid-body-panel div.aui-grid-cell'));
                                 let bestCell = null;
                                 let minTop = 999999;
 
                                 for (const cell of bodyCells) {
                                     if (cell.offsetParent === null) continue;
+                                    const txt = (cell.innerText || cell.textContent || '').trim();
+                                    if (!txt || txt.toLowerCase().includes('no data')) continue;
                                     const r = cell.getBoundingClientRect();
                                     if (r.width < 15 || r.height < 12 || r.height > 65) continue;
                                     const cellCenterX = r.left + (r.width / 2);
@@ -3062,10 +3082,17 @@ def extraction_worker(start_num, count, force_bypass=False):
                                 }
                             }
 
-                            const anyCell = document.querySelector('.aui-grid-body-panel td, table tbody td');
-                            if (anyCell && anyCell.offsetParent !== null) {
-                                anyCell.setAttribute('data-s1a-branch-row1', 'true');
-                                return 'FOUND';
+                            // Strict fallback: ONLY non-empty cells inside AUIGrid body panel (never search form tables!)
+                            const auiCells = Array.from(document.querySelectorAll('.aui-grid-body-panel td, .aui-grid-body-panel div.aui-grid-cell'));
+                            for (const cell of auiCells) {
+                                if (cell.offsetParent === null) continue;
+                                const txt = (cell.innerText || cell.textContent || '').trim();
+                                if (!txt || txt.toLowerCase().includes('no data')) continue;
+                                const r = cell.getBoundingClientRect();
+                                if (r.width >= 15 && r.height >= 12 && r.height <= 65) {
+                                    cell.setAttribute('data-s1a-branch-row1', 'true');
+                                    return 'FOUND';
+                                }
                             }
 
                             return 'NO_DATA';
@@ -3082,7 +3109,7 @@ def extraction_worker(start_num, count, force_bypass=False):
                             branch_cell_loc.scroll_into_view_if_needed()
                             branch_cell_loc.click()
                         else:
-                            time.sleep(0.5)
+                            time.sleep(0.4)
                             continue
 
                         if not sleep_interruptible(0.5):
@@ -3118,7 +3145,7 @@ def extraction_worker(start_num, count, force_bypass=False):
                             if _is_crash_exception(pe):
                                 raise _TabCrashError(f"Browser tab crashed (Aw, Snap!) opening Basic Info at Customer ID {current_str}: {pe}")
 
-                        for _ in range(10):
+                        for _ in range(8):
                             if not sleep_interruptible(0.4):
                                 if stall_triggered_event.is_set():
                                     _check_watchdog_and_crash(current_str)
@@ -3129,12 +3156,15 @@ def extraction_worker(start_num, count, force_bypass=False):
 
                         if popup_frame:
                             break
-                        else:
-                            add_log(f"  Retrying Basic Info popup for {current_str}...")
+                        elif _pop_attempt < 2:
+                            add_log(f"  Retrying Basic Info popup for {current_str} ({_pop_attempt + 2}/3)...")
                             click_box_with_arrow(page)
-                            time.sleep(0.5)
+                            time.sleep(0.4)
+                        else:
+                            add_log(f"  No Basic Info popup for {current_str} after 3 attempts (empty row). Skipping.")
+                            grid_status = "NO_DATA"
 
-                    if grid_status == "NO_DATA":
+                    if grid_status == "NO_DATA" or not popup_frame:
                         last_completed_num = current_num
                         checked_cnt = idx + 1
                         _hb_metrics["current"] = checked_cnt
@@ -3396,6 +3426,7 @@ def extraction_worker(start_num, count, force_bypass=False):
                 extractor_name=_first_nm,
             )
             _record_ids_to_global_registry(extracted_records, final_batch_num, excel_filename, final_date_str)
+            _push_s1_batch_to_master_sheet(extracted_records, final_batch_label, final_date_str, _first_nm, excel_filename)
             # Clean up temporary working file so Excel_Files stays ultra-clean
             if temp_excel_filepath != excel_filepath and os.path.exists(temp_excel_filepath):
                 try:
@@ -3479,18 +3510,7 @@ def extraction_worker(start_num, count, force_bypass=False):
                 send_telegram=True, session_code=session_code, recent_ids=rem_ids,
                 range_start=_final_actual_start, range_end=_final_actual_end,
                 batch_num=final_batch_num, output_filename=_fin_out_fn, batch_entry=_batch_entry_payload,
-                auto_skip_mode=not force_bypass,
-            )
-        # Single summary duplicate notification per batch run (zero per-row spam!)
-        if skipped_dups and not force_bypass:
-            _emit_duplicate_summary_once(
-                session_code=session_code,
-                range_label=range_label,
-                skipped_count=len(skipped_dups),
-                new_saved_count=len(extracted_records),
-                existing_batches=existing_batches,
-                sample_skipped_ids=sample_skipped_ids,
-                output_filename=_fin_out_fn,
+                auto_skip_mode=True,
             )
         if caffeinate_proc:
             try:
