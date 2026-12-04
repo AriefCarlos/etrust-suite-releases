@@ -1416,12 +1416,12 @@ def format_batch_numbers_token(batch_nums):
     return tok
 
 def build_s2_output_filename(source_filenames, enriched_count, total_target, fallback_first_name=""):
-    """Build clean per-batch or multi-batch S2 filename with exact enriched count and _Partial suffix when incomplete.
+    """Build clean v1.4.0 per-batch or multi-batch S2 filename with exact enriched count and _Partial suffix when incomplete.
     Examples:
-      Single 10/10: S2_2026-12-01_Batch3_Arief_10rows.xlsx
-      Single  8/10: S2_2026-12-01_Batch3_Arief_8of10rows_Partial.xlsx
-      Multi  1-3  : S2_2026-12-01_Batch1-3_Arief_25rows.xlsx
-      Multi 1+3+5 : S2_2026-12-01_Batch1+3+5_Arief_20of25rows_Partial.xlsx
+      Single 10/10: S2_Batch6_2026-12-04_Arief_10rows.xlsx
+      Single  8/10: S2_Batch6_2026-12-04_Arief_8of10rows_Partial.xlsx
+      Multi  6-8  : S2_Batch6-8_2026-12-04_Arief_25rows.xlsx
+      Multi 6+8+10: S2_Batch6+8+10_2026-12-04_Arief_20of25rows_Partial.xlsx
     """
     en_n = max(0, int(enriched_count or 0))
     tot_n = max(en_n, int(total_target or 0))
@@ -1431,9 +1431,20 @@ def build_s2_output_filename(source_filenames, enriched_count, total_target, fal
     srcs = [os.path.basename(str(f or "").strip()) for f in (source_filenames or []) if str(f or "").strip()]
     today_str = datetime.now().strftime("%Y-%m-%d")
 
-    # Single-file S2 naming (S1_ -> S2_)
+    # Single-file S2 naming (S1_Batch<N>_<YYYY-MM-DD>_... or legacy S1_<YYYY-MM-DD>_Batch<N>_...)
     if len(srcs) == 1:
         src = srcs[0]
+        m_v14 = re.match(
+            r"^S1_(Batch\d+)_(\d{4}-\d{2}-\d{2})_([A-Za-z][A-Za-z0-9]*)_\d+rows\.xlsx$",
+            src,
+            flags=re.IGNORECASE,
+        )
+        if m_v14:
+            b_tok = "Batch" + re.sub(r"[^0-9]", "", m_v14.group(1))
+            d_str = m_v14.group(2)
+            name_tok = m_v14.group(3)
+            return f"S2_{b_tok}_{d_str}_{name_tok}_{count_part}.xlsx"
+
         m_v121 = re.match(
             r"^S1_(\d{4}-\d{2}-\d{2})_(Batch\d+)_([A-Za-z][A-Za-z0-9]*)_\d+rows\.xlsx$",
             src,
@@ -1443,7 +1454,7 @@ def build_s2_output_filename(source_filenames, enriched_count, total_target, fal
             d_str = m_v121.group(1)
             b_tok = "Batch" + re.sub(r"[^0-9]", "", m_v121.group(2))
             name_tok = m_v121.group(3)
-            return f"S2_{d_str}_{b_tok}_{name_tok}_{count_part}.xlsx"
+            return f"S2_{b_tok}_{d_str}_{name_tok}_{count_part}.xlsx"
 
         m_v120 = re.match(
             r"^(Batch\d+)_([A-Za-z][A-Za-z0-9]*)_\d+rows\.xlsx$",
@@ -1453,7 +1464,7 @@ def build_s2_output_filename(source_filenames, enriched_count, total_target, fal
         if m_v120:
             b_tok = "Batch" + re.sub(r"[^0-9]", "", m_v120.group(1))
             name_tok = m_v120.group(2)
-            return f"S2_{today_str}_{b_tok}_{name_tok}_{count_part}.xlsx"
+            return f"S2_{b_tok}_{today_str}_{name_tok}_{count_part}.xlsx"
 
         stem = os.path.splitext(src)[0]
         stem = re.sub(r"_(?:\d+of)?\d+rows(?:_Partial)?$", "", stem, flags=re.IGNORECASE)
@@ -1463,7 +1474,7 @@ def build_s2_output_filename(source_filenames, enriched_count, total_target, fal
             stem = "S2_" + stem
         return f"{stem}_{count_part}.xlsx"
 
-    # Multi-file / Combined S2 naming (Option A — Batch List)
+    # Multi-file / Combined S2 naming: S2_Batch6-8_<YYYY-MM-DD>_<FirstName>_<EnrichedRows>rows.xlsx
     dates_found = []
     batch_nums = []
     all_have_batch = bool(srcs)
@@ -1497,7 +1508,7 @@ def build_s2_output_filename(source_filenames, enriched_count, total_target, fal
     else:
         batch_tok = "Combined"
 
-    return f"S2_{date_tok}_{batch_tok}_{first_name}_{count_part}.xlsx"
+    return f"S2_{batch_tok}_{date_tok}_{first_name}_{count_part}.xlsx"
 
 def _unique_s2_filepath(filename):
     """Ensure a new S2 export never overwrites an existing .xlsx file in Excel_Files/."""
@@ -1514,11 +1525,12 @@ def _unique_s2_filepath(filename):
         idx += 1
 
 def _extract_enriched_rows_df(df):
-    """Return a clean 9-column DataFrame containing only rows with non-empty TEL1 or TEL2."""
-    cols9 = ["Customer ID", "Order Number", "Customer Name", "NRIC", "Product", "TEL1", "TEL2", "Date", "Batch"]
+    """Return a clean 10-column Master Sheet DataFrame containing only rows with non-empty TEL1 or TEL2."""
+    cols10 = ["Customer ID", "Order Number", "Customer Name", "NRIC", "Product", "TEL1", "TEL2", "Date", "Batch", "Extractor"]
     if df is None or len(df) == 0:
-        return pd.DataFrame(columns=cols9)
+        return pd.DataFrame(columns=cols10)
     df_norm = ensure_seven_columns(df.copy())
+    def_ext = _resolve_first_name()
     kept = []
     for row in df_norm.itertuples(index=False):
         t1 = _normalize_malaysian_phone(_clean_cell_str(row[5]))
@@ -1535,8 +1547,9 @@ def _extract_enriched_rows_df(df):
             t2,
             (_clean_cell_str(row[7]) if len(row) > 7 else "") or datetime.now().strftime("%Y-%m-%d"),
             _clean_cell_str(row[8]) if len(row) > 8 else "",
+            (_clean_cell_str(row[9]) if len(row) > 9 else "") or def_ext,
         ])
-    return pd.DataFrame(kept, columns=cols9)
+    return pd.DataFrame(kept, columns=cols10)
 
 def _save_s2_temp_progress(df, temp_filepath):
     """Save crash-safe mid-run enriched rows to a temporary S2_running_*.xlsx file."""
@@ -1574,6 +1587,9 @@ def _finalize_s2_run_excel(df, source_filenames, total_target, temp_filepath="")
 
 def _infer_owner_from_filename(filename):
     fn = os.path.basename(str(filename or ""))
+    m_v14 = re.match(r"^(?:S1|S2)_Batch\d+(?:[-+]\d+)*_\d{4}-\d{2}-\d{2}_([A-Za-z][A-Za-z0-9]*)_(?:\d+of)?\d+rows(?:_Partial)?\.xlsx$", fn, flags=re.IGNORECASE)
+    if m_v14:
+        return m_v14.group(1)
     m = re.match(r"^(?:S1_\d{4}-\d{2}-\d{2}_)?Batch\d+_([A-Za-z][A-Za-z0-9]*)_\d+rows\.xlsx$", fn, flags=re.IGNORECASE)
     return m.group(1) if m else ""
 
@@ -2153,23 +2169,25 @@ def _infer_date_batch_from_filename(filename):
     return d_val, b_val
 
 def ensure_seven_columns(df, source_filename=""):
-    """Normalize any S1 (5-col or 7-col with Date/Batch), S2 (7-col), or Master (9-col) DataFrame
-    into the canonical 9-column Master schema:
-    [Customer ID, Order Number, Customer Name, NRIC, Product, TEL1, TEL2, Date, Batch] (+ any trailing cols).
-    Never mistakes S1's Date/Batch columns for TEL1/TEL2!
+    """Normalize any S1 (5/7/8-col with Date/Batch/Extractor), S2 (7-col), or Master (9/10-col) DataFrame
+    into the canonical 10-column Master schema:
+    [Customer ID, Order Number, Customer Name, NRIC, Product, TEL1, TEL2, Date, Batch, Extractor] (+ any trailing cols).
+    Never mistakes S1's Date/Batch/Extractor columns for TEL1/TEL2!
     """
     df = df.copy()
     cols = [str(c).strip() for c in df.columns]
     df.columns = cols
     lower_map = {c.lower(): c for c in cols}
     inf_date, inf_batch = _infer_date_batch_from_filename(source_filename)
+    inf_ext = _infer_owner_from_filename(source_filename) or _resolve_first_name()
 
-    # Extract Date & Batch by header name if present
+    # Extract Date, Batch & Extractor by header name if present
     date_series = df[lower_map["date"]].astype(str) if "date" in lower_map else pd.Series([""] * len(df), index=df.index)
     batch_series = df[lower_map["batch"]].astype(str) if "batch" in lower_map else pd.Series([""] * len(df), index=df.index)
+    ext_series = df[lower_map["extractor"]].astype(str) if "extractor" in lower_map else pd.Series([""] * len(df), index=df.index)
 
-    # Identify core base columns excluding Date/Batch
-    non_meta_cols = [c for c in cols if c.lower() not in ("date", "batch")]
+    # Identify core base columns excluding Date/Batch/Extractor
+    non_meta_cols = [c for c in cols if c.lower() not in ("date", "batch", "extractor")]
     base_names = ["Customer ID", "Order Number", "Customer Name", "NRIC", "Product", "TEL1", "TEL2"]
     out = pd.DataFrame(index=df.index)
 
@@ -2180,7 +2198,7 @@ def ensure_seven_columns(df, source_filename=""):
         else:
             out[base_names[i]] = ""
 
-    # Cols F & G: TEL1 & TEL2 (header-aware so Date/Batch are never mistaken for TEL1/TEL2)
+    # Cols F & G: TEL1 & TEL2 (header-aware so Date/Batch/Extractor are never mistaken for TEL1/TEL2)
     if "tel1" in lower_map:
         out["TEL1"] = df[lower_map["tel1"]].astype(str)
     elif len(non_meta_cols) > 5:
@@ -2195,18 +2213,22 @@ def ensure_seven_columns(df, source_filename=""):
     else:
         out["TEL2"] = ""
 
-    # Cols H & I: Date & Batch (fill blank cells from inferred filename metadata when available)
+    # Cols H, I & J: Date, Batch & Extractor
     date_clean = date_series.fillna("").replace({"nan": "", "None": ""}).str.strip()
     batch_clean = batch_series.fillna("").replace({"nan": "", "None": ""}).str.strip()
+    ext_clean = ext_series.fillna("").replace({"nan": "", "None": ""}).str.strip()
     if inf_date:
         date_clean = date_clean.where(date_clean != "", inf_date)
     if inf_batch:
         batch_clean = batch_clean.where(batch_clean != "", inf_batch)
+    if inf_ext:
+        ext_clean = ext_clean.where(ext_clean != "", inf_ext)
     out["Date"] = date_clean
     out["Batch"] = batch_clean
+    out["Extractor"] = ext_clean
 
-    # Preserve any extra trailing columns beyond the 7 core + Date/Batch
-    used_lower = {c.lower() for c in non_meta_cols[:7]} | {"date", "batch", "tel1", "tel2"}
+    # Preserve any extra trailing columns beyond the 7 core + Date/Batch/Extractor
+    used_lower = {c.lower() for c in non_meta_cols[:7]} | {"date", "batch", "extractor", "tel1", "tel2"}
     for c in cols:
         if c.lower() not in used_lower and c not in out.columns:
             out[c] = df[c].astype(str)
@@ -4256,7 +4278,7 @@ HTML_PAGE = """<!DOCTYPE html>
       <button id="stopBtn" class="btn btn-stop" style="display:none;" onclick="stopExtraction()">Stop &amp; Save Excel Immediately</button>
     </div>
     <div class="btn-grid">
-      <button id="copyGSheetsBtn" class="btn btn-sheets" onclick="copyForGoogleSheets()">Copy Rows for Google Sheets</button>
+      <button id="copyGSheetsBtn" class="btn btn-sheets" onclick="copyForGoogleSheets()">📋 Copy Rows (No Header)</button>
       <button class="btn btn-outline" style="width:100%;" onclick="openExcelFolder()">Open Excel Folder</button>
     </div>
   </section>
@@ -5051,11 +5073,11 @@ class RequestHandler(BaseHTTPRequestHandler):
             if target_df is None:
                 self._send_json({"ok": False, "error": "No extracted rows available yet."}, 404)
                 return
-            target_df = ensure_seven_columns(target_df)
+            target_df = ensure_seven_columns(target_df, source_filename=req_file)
             lines = []
             for row_vals in target_df.itertuples(index=False):
                 out_cells = []
-                for idx_c, raw_v in enumerate(row_vals[:9]):
+                for idx_c, raw_v in enumerate(row_vals[:10]):
                     v = "" if raw_v is None else str(raw_v).strip()
                     if v.lower() == "nan":
                         v = ""
@@ -5065,7 +5087,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                         v = "'" + _normalize_malaysian_phone(v)
                     elif idx_c in (0, 1) and v and v.isdigit():
                         v = "'" + v
-                    out_cells.append(v)
+                    out_cells.append(v.replace("\t", " ").replace("\r", " ").replace("\n", " "))
                 lines.append("\t".join(out_cells))
             self._send_json({"ok": True, "tsv": "\n".join(lines), "count": len(lines)})
         elif parsed.path == "/health":

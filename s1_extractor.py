@@ -53,6 +53,7 @@ EXCEL_DIR = os.path.join(BASE_DIR, "Excel_Files")
 LICENSE_FILE = os.path.join(BASE_DIR, "license.txt")
 HISTORY_FILE = os.path.join(BASE_DIR, "session_history.json")
 DAILY_COUNTER_FILE = os.path.join(BASE_DIR, "daily_batch_counter.json")
+LOCAL_ID_REGISTRY_FILE = os.path.join(BASE_DIR, "local_id_registry.json")
 VERSION_FILE = os.path.join(BASE_DIR, "version.json")
 BACKUPS_DIR = os.path.join(BASE_DIR, "BACKUPS")
 
@@ -161,6 +162,8 @@ state = {
     "current_records": [],
     "latest_records": [],
     "latest_filename": "",
+    "duplicate_summary": None,
+    "bypass_request": None,
 }
 state_lock = threading.Lock()
 _totals_cache = {"ts": 0.0, "data": None}
@@ -1293,9 +1296,14 @@ def emit_telemetry(
     output_filename="",
     batch_entry=None,
     range_warned=False,
+    auto_skip_mode=True,
+    bypass_request=None,
+    existing_batches=None,
 ):
     batch_copy = list(recent_ids) if recent_ids else []
     b_entry_copy = dict(batch_entry) if isinstance(batch_entry, dict) else None
+    byp_copy = dict(bypass_request) if isinstance(bypass_request, dict) else None
+    ex_bat_copy = list(existing_batches) if isinstance(existing_batches, list) else None
     def _worker():
         try:
             cfg = _load_telemetry_config()
@@ -1326,6 +1334,7 @@ def emit_telemetry(
                 "output_filename": str(output_filename or ""),
                 "recent_ids": batch_copy,
                 "error": str(error_trace or ""),
+                "auto_skip_mode": bool(auto_skip_mode),
                 "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             }
@@ -1337,6 +1346,10 @@ def emit_telemetry(
                 payload["batch_num"] = int(batch_num)
             if b_entry_copy is not None:
                 payload["batch_entry"] = b_entry_copy
+            if byp_copy is not None:
+                payload["bypass_request"] = byp_copy
+            if ex_bat_copy is not None:
+                payload["existing_batches"] = ex_bat_copy
             if range_warned:
                 payload["range_warned"] = True
 
@@ -1376,7 +1389,7 @@ def emit_telemetry(
                         _save_cached_teammate_name(DEVICE_ID, ent_nm2)
                     if resp2.get("command"):
                         _apply_remote_command(resp2.get("command"))
-                    if resp2.get("duplicate_alert") and not local_s3_ok:
+                    if resp2.get("duplicate_alert") and not local_s3_ok and not auto_skip_mode:
                         _notify_client_duplicate_alert(resp2.get("duplicate_alert"), cfg=cfg)
         except Exception as e:
             _log_telemetry_error("Emit", e)
@@ -1724,27 +1737,462 @@ def _resolve_first_name():
         return "Arief" if DEVICE_ID in OWNER_WHITELIST else "Agent"
     return cleaned[0].upper() + cleaned[1:] if len(cleaned) > 1 else cleaned.upper()
 
-def _local_next_daily_batch_num(date_str):
-    counters = {}
+def _local_next_global_batch_num():
+    """Continuous non-resetting global Batch counter fallback (never resets at midnight)."""
+    data = {}
     if os.path.exists(DAILY_COUNTER_FILE):
         try:
             with open(DAILY_COUNTER_FILE, "r", encoding="utf-8") as f:
                 raw = json.load(f)
             if isinstance(raw, dict):
-                counters = raw
+                data = raw
         except Exception:
             pass
-    next_n = int(counters.get(date_str, 0)) + 1
-    counters[date_str] = next_n
+    best = int(data.get("global_batch_seq") or 0)
+    # Seed from highest Batch<N> across existing local files and history
+    if os.path.isdir(EXCEL_DIR):
+        try:
+            for fn in os.listdir(EXCEL_DIR):
+                if fn.startswith("~$") or not fn.lower().endswith(".xlsx"):
+                    continue
+                mb = re.search(r"Batch(\d+)", fn, flags=re.IGNORECASE)
+                if mb:
+                    best = max(best, int(mb.group(1)))
+        except Exception:
+            pass
+    with state_lock:
+        for h in state.get("history", []):
+            best = max(best, int(h.get("batch_num") or 0))
+            mb = re.search(r"Batch(\d+)", str(h.get("filename") or ""), flags=re.IGNORECASE)
+            if mb:
+                best = max(best, int(mb.group(1)))
+    next_n = best + 1
+    data["global_batch_seq"] = next_n
     try:
         with open(DAILY_COUNTER_FILE, "w", encoding="utf-8") as f:
-            json.dump(counters, f, indent=2)
+            json.dump(data, f, indent=2)
     except Exception:
         pass
     return next_n
 
-def _register_global_batch(actual_start_id, actual_end_id, saved_count, temp_filename, session_code=""):
-    """Request global daily batch_num from S3 (8777) -> fallback Cloud Relay -> fallback local daily counter."""
+def _load_local_id_registry_cache():
+    """Load merged local + bundled seed Customer ID registry ({cid: {batch_num, batch_label, excel_filename, extractor_name, date}})."""
+    merged = {}
+    for p in (os.path.join(BUNDLE_DIR, "id_registry_seed.json"), LOCAL_ID_REGISTRY_FILE):
+        if os.path.isfile(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                if isinstance(raw, dict):
+                    for cid, v in raw.items():
+                        if not isinstance(v, dict):
+                            continue
+                        merged[str(cid)] = {
+                            "batch_num": int(v.get("batch_num", v.get("b", 0)) or 0),
+                            "batch_label": str(v.get("batch_label", v.get("l", "")) or ""),
+                            "excel_filename": str(v.get("excel_filename", v.get("f", "")) or ""),
+                            "extractor_name": str(v.get("extractor_name", v.get("e", "")) or ""),
+                            "date": str(v.get("date", v.get("d", "")) or ""),
+                        }
+            except Exception:
+                pass
+    return merged
+
+def _save_local_id_registry_entries(records, batch_num, excel_filename, extractor_name, date_str):
+    if not records:
+        return
+    try:
+        cur = {}
+        if os.path.isfile(LOCAL_ID_REGISTRY_FILE):
+            with open(LOCAL_ID_REGISTRY_FILE, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                cur = raw
+        bl = f"Batch{int(batch_num)}" if int(batch_num or 0) > 0 else ""
+        changed = False
+        for r in records:
+            cid = str(r.get("Customer ID") or r.get("customer_id") or "").strip().lstrip("'")
+            if cid and cid.isdigit() and cid not in cur:
+                cur[cid] = {
+                    "b": int(batch_num or 0),
+                    "l": bl,
+                    "f": str(excel_filename or ""),
+                    "e": str(extractor_name or ""),
+                    "d": str(date_str or ""),
+                }
+                changed = True
+        if changed:
+            tmp = LOCAL_ID_REGISTRY_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cur, f, ensure_ascii=False, separators=(",", ":"))
+            os.replace(tmp, LOCAL_ID_REGISTRY_FILE)
+    except Exception:
+        pass
+
+def _check_range_global_registry(start_num, end_num):
+    """Check all Customer IDs in [start_num..end_num] against S3 / Cloud Relay / local global registry BEFORE scraping."""
+    s_i = int(start_num)
+    e_i = int(end_num)
+    targets = [str(n) for n in range(s_i, e_i + 1)]
+    existing_ids = {}
+    cfg = _load_telemetry_config()
+    local_url = (cfg.get("local_fleet_url") or "http://127.0.0.1:8777/api/telemetry").strip()
+    s3_base = local_url.split("/api/telemetry")[0] if "/api/telemetry" in local_url else "http://127.0.0.1:8777"
+
+    # 1. Local S3 registry (authoritative on owner MacBook, <5ms)
+    res_s3 = _post_json_safe(
+        f"{s3_base}/api/registry/check_range",
+        {"start_id": s_i, "end_id": e_i},
+        timeout=4.0,
+        log_errors=False,
+    )
+    if isinstance(res_s3, dict) and res_s3.get("ok"):
+        for cid, info in (res_s3.get("existing_ids") or {}).items():
+            if isinstance(info, dict):
+                existing_ids[str(cid)] = info
+    else:
+        # 2. Remote teammate path: merge local/bundled seed + Cloud Relay v1.4 check_range (or v1.0 fleet fallback)
+        local_cache = _load_local_id_registry_cache()
+        for cid in targets:
+            if cid in local_cache:
+                existing_ids[cid] = local_cache[cid]
+        cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
+        if cloud_url.startswith(("http://", "https://")):
+            res_c = _post_json_safe(
+                cloud_url,
+                {
+                    "action": "check_range",
+                    "relay_secret": cfg.get("relay_secret") or DEFAULT_RELAY_SECRET,
+                    "start_id": s_i,
+                    "end_id": e_i,
+                },
+                timeout=12.0,
+                log_errors=False,
+            )
+            if isinstance(res_c, dict) and res_c.get("ok") and isinstance(res_c.get("existing_ids"), dict):
+                for cid, info in res_c["existing_ids"].items():
+                    if isinstance(info, dict) and str(cid) not in existing_ids:
+                        existing_ids[str(cid)] = info
+            else:
+                # Compatible fallback if Apps Script is still v1.0
+                sep = "&" if "?" in cloud_url else "?"
+                cd = _get_json_safe(f"{cloud_url}{sep}action=fleet", timeout=10.0, log_errors=False)
+                if isinstance(cd, dict) and cd.get("ok"):
+                    for rk, rrec in (cd.get("extracted_registry") or {}).items():
+                        if not isinstance(rrec, dict) or rrec.get("saved") is False:
+                            continue
+                        parts = str(rk).split(":", 2)
+                        if len(parts) == 3 and parts[0] == "S1" and parts[1].upper() in ("ID", "CID") and parts[2] in targets:
+                            cid = parts[2]
+                            if cid not in existing_ids:
+                                existing_ids[cid] = {
+                                    "batch_num": int(rrec.get("batch_num") or 0),
+                                    "batch_label": str(rrec.get("batch_label") or rrec.get("session_code") or "Cloud Batch"),
+                                    "excel_filename": str(rrec.get("excel_filename") or ""),
+                                    "extractor_name": str(rrec.get("teammate_name") or "Teammate"),
+                                    "date": str(rrec.get("timestamp") or "")[:10],
+                                }
+
+    new_ids = [cid for cid in targets if cid not in existing_ids]
+    groups = {}
+    for cid, info in existing_ids.items():
+        bl = str(info.get("batch_label") or (f"Batch{info.get('batch_num')}" if info.get("batch_num") else "Existing"))
+        efn = str(info.get("excel_filename") or "")
+        ex_nm = str(info.get("extractor_name") or "")
+        gk = (bl, efn, ex_nm)
+        g = groups.setdefault(gk, {
+            "batch_num": int(info.get("batch_num") or 0),
+            "batch_label": bl,
+            "excel_filename": efn,
+            "extractor_name": ex_nm,
+            "date": str(info.get("date") or ""),
+            "count": 0,
+        })
+        g["count"] += 1
+    existing_batches = sorted(groups.values(), key=lambda x: (-int(x["count"]), int(x["batch_num"] or 999999)))
+    return {
+        "existing_ids": existing_ids,
+        "new_ids": new_ids,
+        "existing_batches": existing_batches,
+        "total_requested": len(targets),
+        "existing_count": len(existing_ids),
+        "new_count": len(new_ids),
+    }
+
+def _record_ids_to_global_registry(records, batch_num, excel_filename, date_str):
+    if not records:
+        return
+    first_name = _resolve_first_name()
+    _save_local_id_registry_entries(records, batch_num, excel_filename, first_name, date_str)
+    id_items = [
+        {"customer_id": str(r.get("Customer ID") or "").strip(), "order_no": str(r.get("Order Number") or "").strip(), "saved": True}
+        for r in records
+        if str(r.get("Customer ID") or "").strip().isdigit()
+    ]
+    if not id_items:
+        return
+    def _w():
+        try:
+            cfg = _load_telemetry_config()
+            local_url = (cfg.get("local_fleet_url") or "http://127.0.0.1:8777/api/telemetry").strip()
+            s3_base = local_url.split("/api/telemetry")[0] if "/api/telemetry" in local_url else "http://127.0.0.1:8777"
+            payload = {
+                "action": "record_ids",
+                "relay_secret": cfg.get("relay_secret") or DEFAULT_RELAY_SECRET,
+                "ids": id_items,
+                "batch_num": int(batch_num or 0),
+                "batch_label": f"Batch{int(batch_num)}" if int(batch_num or 0) > 0 else "",
+                "excel_filename": str(excel_filename or ""),
+                "extractor_name": first_name,
+                "device_id": DEVICE_ID,
+                "date": str(date_str or ""),
+                "source": "S1_BATCH",
+            }
+            res = _post_json_safe(f"{s3_base}/api/registry/record_ids", payload, timeout=4.0, log_errors=False)
+            if not (isinstance(res, dict) and res.get("ok")):
+                cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
+                if cloud_url.startswith(("http://", "https://")):
+                    payload["ids"] = [x["customer_id"] for x in id_items[:500]]
+                    _post_json_safe(cloud_url, payload, timeout=15.0, log_errors=False)
+        except Exception:
+            pass
+    threading.Thread(target=_w, daemon=True).start()
+
+def _emit_duplicate_summary_once(session_code, range_label, skipped_count, new_saved_count, existing_batches, sample_skipped_ids, output_filename=""):
+    """Send 1 single duplicate auto-skip summary notification per batch run to S3 and Telegram (no per-row spam)."""
+    if int(skipped_count or 0) <= 0:
+        return
+    def _w():
+        try:
+            cfg = _load_telemetry_config()
+            if not cfg.get("enabled", True):
+                return
+            my_name = _resolve_teammate_name(DEVICE_ID) or _resolve_first_name()
+            lines = [
+                "🛡️ <b>Duplicate Auto-Skip Summary — E-Trust S1</b>",
+                f"👤 <b>Teammate:</b> {_html.escape(my_name)} (<code>{_html.escape(DEVICE_ID)}</code>)",
+                f"🎯 <b>Requested Range:</b> <code>{_html.escape(range_label)}</code>",
+                f"⏭️ <b>Duplicates Auto-Skipped:</b> <b>{int(skipped_count)}</b> ID(s)",
+                f"✅ <b>New Rows Saved:</b> <b>{int(new_saved_count)}</b> row(s)",
+            ]
+            if output_filename:
+                lines.append(f"📄 <b>New Batch File:</b> <code>{_html.escape(output_filename)}</code>")
+            elif int(new_saved_count or 0) == 0:
+                lines.append("📄 <b>New Batch File:</b> <i>Skipped (0 new IDs — no empty Excel created)</i>")
+            if existing_batches:
+                lines.append("📦 <b>Duplicates Already Exist In:</b>")
+                for eb in existing_batches[:8]:
+                    if isinstance(eb, dict):
+                        bl = str(eb.get("batch_label") or "Existing")
+                        efn = str(eb.get("excel_filename") or "")
+                        ex_nm = str(eb.get("extractor_name") or "")
+                        ecnt = int(eb.get("count") or 0)
+                        fn_s = f" (<code>{_html.escape(efn)}</code>)" if efn else ""
+                        ex_s = f" · {_html.escape(ex_nm)}" if ex_nm else ""
+                        lines.append(f"  • <b>{_html.escape(bl)}</b>{fn_s}{ex_s} — {ecnt} ID(s)")
+            lines.append(f"🏷️ <b>Session:</b> <code>{_html.escape(session_code)}</code>")
+            lines.append(f"🕒 <i>{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</i>")
+            tg_sent = False
+            if cfg.get("telegram_enabled", True):
+                tg_sent = _send_direct_telegram_html("\n".join(lines), cfg=cfg)
+
+            local_url = (cfg.get("local_fleet_url") or "http://127.0.0.1:8777/api/telemetry").strip()
+            s3_base = local_url.split("/api/telemetry")[0] if "/api/telemetry" in local_url else "http://127.0.0.1:8777"
+            body = {
+                "device_id": DEVICE_ID,
+                "teammate_name": my_name,
+                "session_code": session_code,
+                "requested_range": range_label,
+                "skipped_count": int(skipped_count),
+                "new_saved_count": int(new_saved_count),
+                "output_filename": str(output_filename or ""),
+                "existing_batches": existing_batches[:12],
+                "sample_skipped_ids": sample_skipped_ids[:30],
+                "direct_tg_sent": bool(tg_sent),
+            }
+            _post_json_safe(f"{s3_base}/api/duplicate_summary", body, timeout=4.0, log_errors=False)
+        except Exception as e:
+            _log_telemetry_error("DupSummary", e)
+    threading.Thread(target=_w, daemon=True).start()
+
+def _send_direct_telegram_with_markup(html_text, reply_markup, cfg=None):
+    try:
+        c = cfg if isinstance(cfg, dict) else _load_telemetry_config()
+        if not (c.get("enabled", True) and c.get("telegram_enabled", True)):
+            return False
+        token = (c.get("bot_token") or "").strip()
+        chat_id = str(c.get("chat_id") or "").strip()
+        if not (token and chat_id):
+            return False
+        resp = _post_json_safe(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": html_text,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+                "reply_markup": reply_markup,
+            },
+            timeout=10.0,
+            log_errors=True,
+            label="TelegramBypass",
+            retries=1,
+        )
+        return bool(isinstance(resp, dict) and resp.get("ok"))
+    except Exception:
+        return False
+
+def request_force_bypass(start_num, count):
+    """Hold a Force Bypass extraction until Admin approves or denies in S3 (8777) or Telegram."""
+    s_i = int(start_num)
+    cnt = max(1, int(count))
+    e_i = s_i + cnt - 1
+    with state_lock:
+        if state["is_running"]:
+            return {"ok": False, "error": "An extraction is already running."}
+        cur_byp = state.get("bypass_request")
+        if isinstance(cur_byp, dict) and cur_byp.get("status") == "pending":
+            return {"ok": False, "error": "A Force Bypass approval request is already pending."}
+
+    chk = _check_range_global_registry(s_i, e_i)
+    req_id = f"BYP-{datetime.now().strftime('%Y%m%d')}-{uuid.uuid4().hex[:4].upper()}"
+    my_name = _resolve_teammate_name(DEVICE_ID) or _resolve_first_name()
+    rng_str = f"{s_i} → {e_i}"
+    ex_batches = chk.get("existing_batches") or []
+    dup_cnt = int(chk.get("existing_count") or 0)
+    req_obj = {
+        "request_id": req_id,
+        "status": "pending",
+        "device_id": DEVICE_ID,
+        "teammate_name": my_name,
+        "app": APP_CODE,
+        "start_num": s_i,
+        "end_num": e_i,
+        "count": cnt,
+        "requested_range": rng_str,
+        "duplicate_count": dup_cnt,
+        "existing_batches": ex_batches[:12],
+        "created_ts": time.time(),
+    }
+    with state_lock:
+        state["bypass_request"] = dict(req_obj)
+    add_log(f"🔐 Force Bypass requested ({req_id}) for {rng_str} — waiting for Admin approval in S3 or Telegram...")
+
+    def _dispatch_and_poll():
+        cfg = _load_telemetry_config()
+        local_url = (cfg.get("local_fleet_url") or "http://127.0.0.1:8777/api/telemetry").strip()
+        s3_base = local_url.split("/api/telemetry")[0] if "/api/telemetry" in local_url else "http://127.0.0.1:8777"
+        cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
+
+        # 1. Try local S3 first (S3 sends the Telegram approval message with inline buttons)
+        res_s3 = _post_json_safe(f"{s3_base}/api/bypass/request", dict(req_obj, direct_tg_sent=False), timeout=4.0, log_errors=False)
+        s3_local_ok = bool(isinstance(res_s3, dict) and res_s3.get("ok"))
+
+        # 2. If remote teammate (S3 not local), send Telegram approval buttons directly + publish to Cloud Relay!
+        tg_sent = False
+        if not s3_local_ok:
+            b_lines = []
+            for eb in ex_batches[:6]:
+                if isinstance(eb, dict):
+                    bl = str(eb.get("batch_label") or "Existing")
+                    efn = str(eb.get("excel_filename") or "")
+                    ecnt = int(eb.get("count") or 0)
+                    b_lines.append(f"  • <b>{_html.escape(bl)}</b>" + (f" (<code>{_html.escape(efn)}</code>)" if efn else "") + f" — {ecnt} ID(s)")
+            msg_lines = [
+                "🔐 <b>BYPASS APPROVAL REQUEST — E-Trust S1</b>",
+                f"👤 <b>Teammate:</b> {_html.escape(my_name)} (<code>{_html.escape(DEVICE_ID)}</code>)",
+                f"🎯 <b>Requested Range:</b> <code>{_html.escape(rng_str)}</code> ({cnt} IDs)",
+                f"⚠️ <b>Duplicate IDs in Range:</b> <b>{dup_cnt}</b> ID(s)",
+            ]
+            if b_lines:
+                msg_lines.append("📦 <b>Existing Batch(es):</b>")
+                msg_lines.extend(b_lines)
+            msg_lines.append(f"🏷️ <b>Request ID:</b> <code>{_html.escape(req_id)}</code>")
+            msg_lines.append("<i>Approve or Deny below (or in S3 Live Team Fleet Monitor):</i>")
+            kb = {
+                "inline_keyboard": [
+                    [{"text": "✅ Approve Bypass (Extract All Including Duplicates)", "callback_data": f"byp_ok:{req_id}"}],
+                    [{"text": "❌ Deny Bypass", "callback_data": f"byp_no:{req_id}"}],
+                ]
+            }
+            tg_sent = _send_direct_telegram_with_markup("\n".join(msg_lines), kb, cfg=cfg)
+            if cloud_url.startswith(("http://", "https://")):
+                _post_json_safe(cloud_url, {"action": "bypass_request", "relay_secret": cfg.get("relay_secret") or DEFAULT_RELAY_SECRET, "request": dict(req_obj, direct_tg_sent=tg_sent)}, timeout=12.0, log_errors=False)
+                # Also emit fleet event so S3 UI picks up pending bypass even on Cloud Relay v1.0!
+                emit_telemetry(
+                    "bypass_requested",
+                    "Awaiting Bypass Approval",
+                    rng_str,
+                    current=0,
+                    total=cnt,
+                    saved=dup_cnt,
+                    current_item=req_id,
+                    send_telegram=False,
+                    session_code=req_id,
+                    range_start=s_i,
+                    range_end=e_i,
+                    bypass_request=dict(req_obj, direct_tg_sent=tg_sent),
+                    existing_batches=ex_batches[:12],
+                )
+
+        # 3. Poll every 2.5 seconds (detects approval within 3 seconds!) for up to 30 minutes
+        deadline = time.time() + 1800.0
+        while time.time() < deadline:
+            with state_lock:
+                cur_b = state.get("bypass_request")
+                if not isinstance(cur_b, dict) or cur_b.get("request_id") != req_id or cur_b.get("status") != "pending":
+                    return
+            dec_status = "pending"
+            # Check local S3
+            st_s3 = _get_json_safe(f"{s3_base}/api/bypass/status?request_id={urllib.parse.quote(req_id)}", timeout=2.0, log_errors=False)
+            if isinstance(st_s3, dict) and st_s3.get("status") in ("approved", "denied"):
+                dec_status = st_s3["status"]
+            # Check Cloud Relay (v1.4 bypass_status -> fallback v1.0 fleet BYPASSDEC row)
+            if dec_status == "pending" and cloud_url.startswith(("http://", "https://")):
+                sep = "&" if "?" in cloud_url else "?"
+                st_c = _get_json_safe(f"{cloud_url}{sep}action=bypass_status&request_id={urllib.parse.quote(req_id)}", timeout=6.0, log_errors=False)
+                if isinstance(st_c, dict) and st_c.get("ok") and st_c.get("status") in ("approved", "denied"):
+                    dec_status = st_c["status"]
+                else:
+                    fl_c = _get_json_safe(f"{cloud_url}{sep}action=fleet", timeout=6.0, log_errors=False)
+                    if isinstance(fl_c, dict) and fl_c.get("ok"):
+                        for fr in (fl_c.get("fleet") or []):
+                            if str(fr.get("device_id") or "").upper() == "BYPASSDEC" and str(fr.get("app") or "").upper() == req_id.upper():
+                                f_st = str(fr.get("status") or "").strip().lower()
+                                if f_st in ("approved", "denied"):
+                                    dec_status = f_st
+                                    break
+
+            if dec_status == "approved":
+                with state_lock:
+                    if isinstance(state.get("bypass_request"), dict) and state["bypass_request"].get("request_id") == req_id:
+                        state["bypass_request"]["status"] = "approved"
+                    if state["is_running"]:
+                        return
+                    state["is_running"] = True
+                    state["stop_requested"] = False
+                    state["is_paused"] = False
+                add_log(f"✅ Admin APPROVED Force Bypass ({req_id})! Starting full extraction including duplicates ({rng_str})...")
+                threading.Thread(target=extraction_worker, args=(s_i, cnt, True), daemon=True).start()
+                return
+            elif dec_status == "denied":
+                with state_lock:
+                    if isinstance(state.get("bypass_request"), dict) and state["bypass_request"].get("request_id") == req_id:
+                        state["bypass_request"]["status"] = "denied"
+                add_log(f"❌ Admin DENIED Force Bypass ({req_id}). Cancelled cleanly.")
+                return
+            time.sleep(2.5)
+
+        with state_lock:
+            if isinstance(state.get("bypass_request"), dict) and state["bypass_request"].get("request_id") == req_id and state["bypass_request"].get("status") == "pending":
+                state["bypass_request"]["status"] = "expired"
+        add_log(f"⏱️ Force Bypass request {req_id} expired without response.")
+
+    threading.Thread(target=_dispatch_and_poll, daemon=True).start()
+    return {"ok": True, "request": req_obj}
+
+def _register_global_batch(actual_start_id, actual_end_id, saved_count, temp_filename, session_code="", saved_ids=None):
+    """Request continuous non-resetting global batch_num from S3 (8777) -> fallback Cloud Relay -> fallback local counter."""
     date_str = datetime.now().strftime("%Y-%m-%d")
     first_name = _resolve_first_name()
     full_name = _resolve_teammate_name(DEVICE_ID) or first_name
@@ -1759,6 +2207,7 @@ def _register_global_batch(actual_start_id, actual_end_id, saved_count, temp_fil
         "saved_count": int(saved_count or 0),
         "temp_filename": str(temp_filename or ""),
         "session_code": str(session_code or ""),
+        "saved_ids": list(saved_ids or [])[:2000],
     }
     cfg = _load_telemetry_config()
     local_url = (cfg.get("local_fleet_url") or "http://127.0.0.1:8777/api/telemetry").strip()
@@ -1771,26 +2220,65 @@ def _register_global_batch(actual_start_id, actual_end_id, saved_count, temp_fil
     if cloud_url.startswith(("http://", "https://")):
         res2 = _post_json_safe(cloud_url, payload, timeout=15.0, log_errors=True, label="BatchRegister", retries=1)
         if isinstance(res2, dict) and res2.get("ok") and res2.get("final_filename"):
-            return int(res2.get("batch_num") or 1), str(res2["final_filename"]), date_str
+            bn_c = int(res2.get("batch_num") or 1)
+            fn_c = str(res2["final_filename"])
+            # Ensure v1.4.0 filename convention S1_Batch<N>_<YYYY-MM-DD>_<Name>_<Rows>rows.xlsx even if Cloud Relay is v1.0
+            if re.match(r"^S1_\d{4}-\d{2}-\d{2}_Batch\d+_", fn_c):
+                fn_c = f"S1_Batch{bn_c}_{date_str}_{first_name}_{int(saved_count)}rows.xlsx"
+            return bn_c, fn_c, date_str
 
-    bnum = _local_next_daily_batch_num(date_str)
-    return bnum, f"S1_{date_str}_Batch{bnum}_{first_name}_{int(saved_count)}rows.xlsx", date_str
+    bnum = _local_next_global_batch_num()
+    return bnum, f"S1_Batch{bnum}_{date_str}_{first_name}_{int(saved_count)}rows.xlsx", date_str
 
-def _build_gsheets_tsv_from_df(df):
-    cols = ["Customer ID", "Order Number", "Customer Name", "NRIC", "Product", "Date", "Batch"]
+def _infer_s1_meta_from_filename(fn):
+    base = os.path.basename(str(fn or "").strip())
+    d_val, b_val, e_val = "", "", ""
+    m_new = re.match(r"^S1_Batch(\d+)_(\d{4}-\d{2}-\d{2})_([A-Za-z][A-Za-z0-9]*)_\d+rows\.xlsx$", base, flags=re.IGNORECASE)
+    if m_new:
+        return m_new.group(2), f"Batch{int(m_new.group(1))}", m_new.group(3)
+    m_old = re.match(r"^S1_(\d{4}-\d{2}-\d{2})_Batch(\d+)_([A-Za-z][A-Za-z0-9]*)_\d+rows\.xlsx$", base, flags=re.IGNORECASE)
+    if m_old:
+        return m_old.group(1), f"Batch{int(m_old.group(2))}", m_old.group(3)
+    md = re.search(r"(\d{4}-\d{2}-\d{2})", base)
+    if md:
+        d_val = md.group(1)
+    mb = re.search(r"Batch(\d+)", base, flags=re.IGNORECASE)
+    if mb:
+        b_val = f"Batch{int(mb.group(1))}"
+    return d_val, b_val, e_val
+
+def _build_gsheets_tsv_from_df(df, fallback_filename="", fallback_extractor=""):
+    """Headerless Master Sheet TSV (8 fixed columns: Customer ID, Order Number, Customer Name, NRIC, Product, Date, Batch, Extractor)."""
+    cols = ["Customer ID", "Order Number", "Customer Name", "NRIC", "Product", "Date", "Batch", "Extractor"]
+    inf_d, inf_b, inf_e = _infer_s1_meta_from_filename(fallback_filename)
+    def_ext = inf_e or fallback_extractor or _resolve_first_name()
+    df = df.copy()
     for c in cols:
         if c not in df.columns:
-            df[c] = ""
+            if c == "Date":
+                df[c] = inf_d or datetime.now().strftime("%Y-%m-%d")
+            elif c == "Batch":
+                df[c] = inf_b
+            elif c == "Extractor":
+                df[c] = def_ext
+            else:
+                df[c] = ""
     df = df[cols].fillna("")
     lines = []
     for row_vals in df.itertuples(index=False):
         out_cells = []
-        for idx_c, raw_v in enumerate(row_vals[:7]):
+        for idx_c, raw_v in enumerate(row_vals[:8]):
             v = "" if raw_v is None else str(raw_v).strip()
             if v.lower() == "nan":
                 v = ""
             if v.endswith(".0") and v[:-2].isdigit():
                 v = v[:-2]
+            if idx_c == 7 and not v:
+                v = def_ext
+            elif idx_c == 5 and not v:
+                v = inf_d or datetime.now().strftime("%Y-%m-%d")
+            elif idx_c == 6 and not v:
+                v = inf_b
             if idx_c == 3 and v:
                 digits = re.sub(r"[^0-9]", "", v)
                 if digits and len(digits) < 12:
@@ -1865,22 +2353,27 @@ def get_next_excel_run_num():
         max_num = max(max_num, len(state.get("history", [])))
     return max_num + 1
 
-def save_to_excel(records, filepath, mirror_desktop=True, batch_date="", batch_label=""):
-    cols = ["Customer ID", "Order Number", "Customer Name", "NRIC", "Product", "Date", "Batch"]
+def save_to_excel(records, filepath, mirror_desktop=True, batch_date="", batch_label="", extractor_name=""):
+    cols = ["Customer ID", "Order Number", "Customer Name", "NRIC", "Product", "Date", "Batch", "Extractor"]
     df = pd.DataFrame(records)
     d_default = batch_date or datetime.now().strftime("%Y-%m-%d")
+    ext_default = extractor_name or _resolve_first_name()
     for c in cols:
         if c not in df.columns:
             if c == "Date":
                 df[c] = d_default
             elif c == "Batch":
                 df[c] = batch_label
+            elif c == "Extractor":
+                df[c] = ext_default
             else:
                 df[c] = ""
     if batch_date:
         df["Date"] = batch_date
     if batch_label:
         df["Batch"] = batch_label
+    if ext_default:
+        df["Extractor"] = ext_default
     df = df[cols]
     df.to_excel(filepath, index=False)
     if mirror_desktop:
@@ -2120,7 +2613,7 @@ def is_page_crashed(page, crash_event=None):
             return True
         return False
 
-def extraction_worker(start_num, count):
+def extraction_worker(start_num, count, force_bypass=False):
     end_num = start_num + count - 1
     timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
     temp_excel_filename = f"S1_running_{start_num}_{timestamp_str}.xlsx"
@@ -2149,23 +2642,87 @@ def extraction_worker(start_num, count):
         state["status_mode"] = ""
         state["status_alert"] = ""
         state["current_records"] = []
+        if force_bypass:
+            state["duplicate_summary"] = None
     with _telemetry_lock:
         _last_live_emit[0] = 0.0
         _pending_recent_ids.clear()
 
-    # Pre-start duplicate range overlap check against S3/Cloud Relay batches, active runs & saved IDs
-    _range_has_overlap = False
-    try:
-        _range_has_overlap, _ = _check_prestart_range_overlap(start_num, end_num, session_code=session_code)
-    except Exception:
-        _range_has_overlap = False
+    # v1.4.0 Default Mode: 100% Automatic Duplicate Auto-Skip (no approval needed!)
+    skipped_dups = {}
+    existing_batches = []
+    sample_skipped_ids = []
+    if force_bypass:
+        target_nums = [start_num + k for k in range(count)]
+        add_log(f"🔓 Force Bypass Approved: Extracting all {len(target_nums)} IDs ({range_label}) including duplicates...")
+    else:
+        chk = _check_range_global_registry(start_num, end_num)
+        skipped_dups = chk.get("existing_ids") or {}
+        existing_batches = chk.get("existing_batches") or []
+        target_nums = [int(x) for x in (chk.get("new_ids") or []) if str(x).isdigit()]
+        sample_skipped_ids = [
+            {
+                "customer_id": cid,
+                "batch_label": info.get("batch_label", ""),
+                "excel_filename": info.get("excel_filename", ""),
+                "extractor_name": info.get("extractor_name", ""),
+            }
+            for cid, info in list(skipped_dups.items())[:30]
+        ]
+        if skipped_dups:
+            batch_list_txt = ", ".join(
+                f"{eb.get('batch_label', 'Batch')} ({eb.get('count', 0)})" for eb in existing_batches[:6]
+            ) or "Global Registry"
+            dup_banner = {
+                "start_num": start_num,
+                "end_num": end_num,
+                "count": count,
+                "requested_range": range_label,
+                "skipped_count": len(skipped_dups),
+                "new_count": len(target_nums),
+                "existing_batches": existing_batches[:10],
+                "all_duplicates": (len(target_nums) == 0),
+                "message": (
+                    f"All {len(skipped_dups)} ID(s) in {range_label} already exist in {batch_list_txt}. Skipped launching Chrome & avoided empty 0rows.xlsx."
+                    if len(target_nums) == 0
+                    else f"Auto-skipped {len(skipped_dups)} duplicate ID(s) already in {batch_list_txt} — extracting {len(target_nums)} new ID(s)."
+                ),
+            }
+            with state_lock:
+                state["duplicate_summary"] = dup_banner
+            if len(target_nums) == 0:
+                add_log(f"⏭️ 100% duplicates detected ({len(skipped_dups)}/{count} IDs already exist in {batch_list_txt}).")
+                add_log("🛡️ Skipping Chrome launch and empty 0rows.xlsx generation. Click '⚠️ Force Bypass' if you intentionally want to re-extract.")
+                with state_lock:
+                    state["status_mode"] = "completed"
+                    state["status_alert"] = f"Skipped {len(skipped_dups)} duplicates (already in {batch_list_txt}) — 0 new IDs."
+                    state["is_running"] = False
+                    state["is_paused"] = False
+                    state["stop_requested"] = False
+                update_prog(count, count, 0)
+                _emit_duplicate_summary_once(
+                    session_code=session_code,
+                    range_label=range_label,
+                    skipped_count=len(skipped_dups),
+                    new_saved_count=0,
+                    existing_batches=existing_batches,
+                    sample_skipped_ids=sample_skipped_ids,
+                    output_filename="",
+                )
+                return
+            add_log(f"⏭️ Auto-skipping {len(skipped_dups)} already-extracted duplicate ID(s) in {batch_list_txt} — extracting {len(target_nums)} new ID(s)...")
+        else:
+            with state_lock:
+                state["duplicate_summary"] = None
 
+    total_work = len(target_nums)
     emit_telemetry(
         "started", "Running", range_label,
-        current=0, total=count, saved=0, current_item=last_current_str,
+        current=0, total=total_work, saved=0, current_item=str(target_nums[0]) if target_nums else last_current_str,
         send_telegram=True, session_code=session_code,
         range_start=start_num, range_end=end_num,
-        range_warned=_range_has_overlap,
+        range_warned=True,
+        auto_skip_mode=not force_bypass,
     )
 
     # Background 10-second heartbeat + 4-second remote command poller (stays active even during login/MFA)
@@ -2173,7 +2730,7 @@ def extraction_worker(start_num, count):
     _hb_metrics = {
         "current": 0,
         "saved": 0,
-        "current_item": last_current_str,
+        "current_item": str(target_nums[0]) if target_nums else last_current_str,
     }
     def _heartbeat_and_cmd_worker():
         last_hb = time.time()
@@ -2192,7 +2749,7 @@ def extraction_worker(start_num, count):
                     emit_telemetry(
                         "heartbeat", st_lbl, range_label,
                         current=_hb_metrics["current"],
-                        total=count,
+                        total=total_work,
                         saved=_hb_metrics["saved"],
                         current_item=_hb_metrics["current_item"],
                         send_telegram=False,
@@ -2200,6 +2757,7 @@ def extraction_worker(start_num, count):
                         recent_ids=rem_b,
                         range_start=start_num,
                         range_end=end_num,
+                        auto_skip_mode=not force_bypass,
                     )
                 except Exception:
                     pass
@@ -2345,8 +2903,8 @@ def extraction_worker(start_num, count):
                         f"Last extracted Customer ID: {last_saved_customer_id or 'None'}."
                     )
 
-            for idx in range(count):
-                if not wait_if_remotely_paused(range_label, checked_cnt, count, len(extracted_records), last_saved_customer_id or last_current_str, session_code):
+            for idx, current_num in enumerate(target_nums):
+                if not wait_if_remotely_paused(range_label, checked_cnt, total_work, len(extracted_records), last_saved_customer_id or last_current_str, session_code):
                     if stall_triggered_event.is_set():
                         _check_watchdog_and_crash(last_current_str)
                     add_log("Stop requested. Saving Excel and closing...")
@@ -2360,11 +2918,10 @@ def extraction_worker(start_num, count):
                         run_outcome = "paused"
                         break
 
-                current_num = start_num + idx
                 current_str = str(current_num)
                 last_current_str = current_str
                 _check_watchdog_and_crash(current_str)
-                add_log(f"[{idx+1}/{count}] Searching Customer ID {current_str}...")
+                add_log(f"[{idx+1}/{total_work}] Searching Customer ID {current_str}...")
 
                 try:
                     target = page
@@ -2583,8 +3140,8 @@ def extraction_worker(start_num, count):
                         _hb_metrics["current"] = checked_cnt
                         _hb_metrics["saved"] = len(extracted_records)
                         _hb_metrics["current_item"] = current_str
-                        update_prog(checked_cnt, count, len(extracted_records))
-                        emit_live_progress(range_label, checked_cnt, count, len(extracted_records), last_saved_customer_id or current_str, session_code)
+                        update_prog(checked_cnt, total_work, len(extracted_records))
+                        emit_live_progress(range_label, checked_cnt, total_work, len(extracted_records), last_saved_customer_id or current_str, session_code)
                         continue
 
                     if not sleep_interruptible(0.5):
@@ -2717,9 +3274,9 @@ def extraction_worker(start_num, count):
                 _hb_metrics["current"] = checked_cnt
                 _hb_metrics["saved"] = len(extracted_records)
                 _hb_metrics["current_item"] = current_str
-                update_prog(checked_cnt, count, len(extracted_records))
+                update_prog(checked_cnt, total_work, len(extracted_records))
                 emit_live_progress(
-                    range_label, checked_cnt, count, len(extracted_records), current_str, session_code,
+                    range_label, checked_cnt, total_work, len(extracted_records), current_str, session_code,
                     new_id_entry={"customer_id": current_str, "order_no": scraped.get("order_no", ""), "saved": True},
                 )
                 if not sleep_interruptible(0.6):
@@ -2806,14 +3363,16 @@ def extraction_worker(start_num, count):
                 saved_count=len(extracted_records),
                 temp_filename=temp_excel_filename,
                 session_code=session_code,
+                saved_ids=[{"customer_id": str(r.get("Customer ID") or ""), "order_no": str(r.get("Order Number") or "")} for r in extracted_records],
             )
+            _first_nm = _resolve_first_name()
             _batch_entry_payload = {
-                "batch_id": f"{final_date_str}::B{final_batch_num}",
+                "batch_id": f"B{final_batch_num}::{final_date_str}",
                 "date": final_date_str,
                 "batch_num": final_batch_num,
                 "batch_label": f"Batch{final_batch_num}",
-                "first_name": _resolve_first_name(),
-                "teammate_name": _resolve_teammate_name(DEVICE_ID) or _resolve_first_name(),
+                "first_name": _first_nm,
+                "teammate_name": _resolve_teammate_name(DEVICE_ID) or _first_nm,
                 "device_id": DEVICE_ID,
                 "actual_start_id": actual_start_id,
                 "actual_end_id": actual_end_id,
@@ -2826,8 +3385,17 @@ def extraction_worker(start_num, count):
             for _r in extracted_records:
                 _r["Date"] = final_date_str
                 _r["Batch"] = final_batch_label
+                _r["Extractor"] = _first_nm
             excel_filepath = os.path.join(EXCEL_DIR, excel_filename)
-            save_to_excel(extracted_records, excel_filepath, mirror_desktop=True, batch_date=final_date_str, batch_label=final_batch_label)
+            save_to_excel(
+                extracted_records,
+                excel_filepath,
+                mirror_desktop=True,
+                batch_date=final_date_str,
+                batch_label=final_batch_label,
+                extractor_name=_first_nm,
+            )
+            _record_ids_to_global_registry(extracted_records, final_batch_num, excel_filename, final_date_str)
             # Clean up temporary working file so Excel_Files stays ultra-clean
             if temp_excel_filepath != excel_filepath and os.path.exists(temp_excel_filepath):
                 try:
@@ -2905,12 +3473,24 @@ def extraction_worker(start_num, count):
         else:
             emit_telemetry(
                 "completed", "Completed", range_label,
-                current=checked_cnt, total=count, saved=len(extracted_records),
+                current=checked_cnt, total=total_work, saved=len(extracted_records),
                 current_item=last_saved_customer_id or last_current_str,
                 last_extracted_id=last_saved_customer_id,
                 send_telegram=True, session_code=session_code, recent_ids=rem_ids,
                 range_start=_final_actual_start, range_end=_final_actual_end,
                 batch_num=final_batch_num, output_filename=_fin_out_fn, batch_entry=_batch_entry_payload,
+                auto_skip_mode=not force_bypass,
+            )
+        # Single summary duplicate notification per batch run (zero per-row spam!)
+        if skipped_dups and not force_bypass:
+            _emit_duplicate_summary_once(
+                session_code=session_code,
+                range_label=range_label,
+                skipped_count=len(skipped_dups),
+                new_saved_count=len(extracted_records),
+                existing_batches=existing_batches,
+                sample_skipped_ids=sample_skipped_ids,
+                output_filename=_fin_out_fn,
             )
         if caffeinate_proc:
             try:
@@ -3952,7 +4532,8 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
     <button id="startBtn" class="btn btn-primary" onclick="startExtraction()">Start Extraction</button>
     <button id="stopBtn" class="btn btn-stop" style="display:none;" onclick="stopExtraction()">Stop Extraction &amp; Save Excel</button>
-    <button id="copyGSheetsBtn" class="btn btn-sheets" onclick="copyForGoogleSheets('', this)">📋 Copy for Google Sheets</button>
+    <button id="copyGSheetsBtn" class="btn btn-sheets" onclick="copyForGoogleSheets('', this)">📋 Copy Rows (No Header)</button>
+    <div id="dupSummaryBanner" style="display:none;margin-top:10px;background:rgba(245,158,11,0.12);border:1px solid rgba(251,191,36,0.42);border-radius:12px;padding:10px 12px;font-size:12px;line-height:1.45;color:#fde68a;"></div>
   </section>
 
   <section class="card stagger" style="--i:3">
@@ -4500,6 +5081,65 @@ async function fetchStatus() {
 
     syncLogs(data.logs || []);
     renderHistory(data.history || []);
+    renderDupAndBypassBanner(data.duplicate_summary, data.bypass_request, data.is_running);
+  } catch (e) {}
+}
+
+function renderDupAndBypassBanner(dupSum, bypReq, isRunning) {
+  const el = document.getElementById('dupSummaryBanner');
+  if (!el) return;
+  if (bypReq && bypReq.status === 'pending') {
+    const batchesTxt = (bypReq.existing_batches || []).slice(0, 5).map(b => `${b.batch_label || 'Batch'} (${b.count || 0})`).join(', ');
+    el.style.display = 'block';
+    el.innerHTML =
+      `<div style="font-weight:700;color:#fbbf24;">🔐 Waiting for Admin Approval in S3 or Telegram...</div>` +
+      `<div style="margin-top:3px;color:#e2e8f0;">Request <code>${escapeHtml(bypReq.request_id || '')}</code> · Range <code>${escapeHtml(bypReq.requested_range || '')}</code>${batchesTxt ? ' · Existing: ' + escapeHtml(batchesTxt) : ''}</div>` +
+      `<button class="btn btn-outline" style="margin-top:8px;padding:6px 12px;font-size:11.5px;width:auto;" onclick="cancelForceBypass()">Cancel Bypass Request</button>`;
+    return;
+  }
+  if (dupSum && Number(dupSum.skipped_count || 0) > 0) {
+    const bList = (dupSum.existing_batches || []).slice(0, 6).map(b => {
+      const fn = b.excel_filename ? ` (${b.excel_filename})` : '';
+      return `<code>${escapeHtml(b.batch_label || 'Batch')}${escapeHtml(fn)}</code> · ${Number(b.count || 0)} ID(s)`;
+    }).join('<br>');
+    const statusNote = bypReq && bypReq.status === 'denied' ? '<div style="color:#fb7185;margin-top:4px;font-weight:700;">❌ Admin denied the last Force Bypass request.</div>' : '';
+    el.style.display = 'block';
+    el.innerHTML =
+      `<div style="font-weight:700;color:#fde68a;">🛡️ Duplicate Auto-Skip: ${Number(dupSum.skipped_count)} skipped · ${Number(dupSum.new_count || 0)} new</div>` +
+      `<div style="margin-top:3px;color:#e2e8f0;">${escapeHtml(dupSum.message || '')}</div>` +
+      (bList ? `<div style="margin-top:5px;font-size:11px;color:#cbd5e1;">${bList}</div>` : '') +
+      statusNote +
+      (!isRunning ? `<button class="btn" style="margin-top:8px;padding:7px 12px;font-size:11.5px;width:auto;background:rgba(245,158,11,0.22);border:1px solid rgba(251,191,36,0.55);color:#fde68a;" onclick="requestForceBypass(${Number(dupSum.start_num)}, ${Number(dupSum.count)})">⚠️ Force Bypass (Re-Extract Duplicates)</button>` : '');
+    return;
+  }
+  el.style.display = 'none';
+  el.innerHTML = '';
+}
+
+async function requestForceBypass(startNum, count) {
+  try {
+    const res = await fetch('/api/request_bypass', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ start_num: startNum, count: count })
+    });
+    const out = await res.json();
+    if (out && out.ok) {
+      showToast('🔐 Bypass Approval Request sent to S3 & Telegram! Waiting for Admin...', 'warn', 4200);
+    } else {
+      showToast((out && out.error) || 'Could not send bypass request.', 'error', 3200);
+    }
+    fetchStatus();
+  } catch (e) {
+    showToast('Failed to send bypass request.', 'error', 3000);
+  }
+}
+
+async function cancelForceBypass() {
+  try {
+    await fetch('/api/cancel_bypass', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    showToast('Bypass request cancelled.', 'info', 2400);
+    fetchStatus();
   } catch (e) {}
 }
 
@@ -4695,7 +5335,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             if target_df is None or len(target_df) == 0:
                 self._send_json({"ok": False, "error": "No extracted rows available yet."}, 404)
                 return
-            tsv_txt, row_cnt = _build_gsheets_tsv_from_df(target_df)
+            tsv_txt, row_cnt = _build_gsheets_tsv_from_df(target_df, fallback_filename=used_name)
             self._send_json({"ok": True, "tsv": tsv_txt, "count": row_cnt, "filename": used_name})
         elif parsed.path == "/health":
             self._send_json({
@@ -4736,6 +5376,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "progress": dict(state["progress"]),
                 "license": verify_license(),
                 "chromium_setup": dict(chromium_setup_state),
+                "duplicate_summary": state.get("duplicate_summary"),
+                "bypass_request": state.get("bypass_request"),
                 "is_frozen": _IS_FROZEN,
                 "version": _load_version_info().get("version", "1.0.0"),
             })
@@ -4773,6 +5415,22 @@ class RequestHandler(BaseHTTPRequestHandler):
         elif self.path == "/api/stop":
             with state_lock:
                 state["stop_requested"] = True
+            self._send_json({"ok": True})
+        elif self.path == "/api/request_bypass":
+            if not verify_license()["valid"]:
+                self._send_json({"ok": False, "error": "License invalid."}, 403)
+                return
+            s_num = int(body.get("start_num", 0))
+            cnt_n = int(body.get("count", 1))
+            if s_num <= 0 or cnt_n <= 0:
+                self._send_json({"ok": False, "error": "Invalid range."}, 400)
+                return
+            res = request_force_bypass(s_num, cnt_n)
+            self._send_json(res, 200 if res.get("ok") else 400)
+        elif self.path == "/api/cancel_bypass":
+            with state_lock:
+                if isinstance(state.get("bypass_request"), dict) and state["bypass_request"].get("status") == "pending":
+                    state["bypass_request"]["status"] = "cancelled"
             self._send_json({"ok": True})
         elif self.path == "/api/update_license":
             new_code = body.get("code", "").strip()

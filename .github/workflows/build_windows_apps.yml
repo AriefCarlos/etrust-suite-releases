@@ -194,7 +194,7 @@ jobs:
               assert os.path.isfile(out_exe), f'Missing compiled exe: {out_exe}'
               return out_exe
 
-          s1_exe = build_one('S1', 's1_extractor.py', 'ETrust_S1_Extractor', 's1_icon.ico', ['logo_clean.png', 'oven_ding.wav'])
+          s1_exe = build_one('S1', 's1_extractor.py', 'ETrust_S1_Extractor', 's1_icon.ico', ['logo_clean.png', 'oven_ding.wav', 'id_registry_seed.json'])
           s2_exe = build_one('S2', 's2_enricher.py', 'ETrust_S2_Enricher', 's2_icon.ico', ['s2_icon.jpg.jpeg', 'oven_ding.wav'])
 
           def make_win_readme(title, exe_list):
