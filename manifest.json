@@ -1,21 +1,21 @@
 {
-  "version": "1.5.4",
-  "release_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/tag/v1.5.4",
+  "version": "1.5.5",
+  "release_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/tag/v1.5.5",
   "s1": {
-    "version": "1.5.4",
+    "version": "1.5.5",
     "url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s1_extractor.py",
-    "mac_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.4/ETrust_S1_Only_Mac_App.zip",
-    "win_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.4/ETrust_S1_Only_Win_App.zip"
+    "mac_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.5/ETrust_S1_Only_Mac_App.zip",
+    "win_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.5/ETrust_S1_Only_Win_App.zip"
   },
   "s2": {
-    "version": "1.5.4",
+    "version": "1.5.5",
     "url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s2_enricher.py",
-    "mac_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.4/ETrust_S2_Only_Mac_App.zip",
-    "win_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.4/ETrust_S2_Only_Win_App.zip"
+    "mac_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.5/ETrust_S2_Only_Mac_App.zip",
+    "win_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.5/ETrust_S2_Only_Win_App.zip"
   },
-  "s1_version": "1.5.4",
+  "s1_version": "1.5.5",
   "s1_url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s1_extractor.py",
-  "s2_version": "1.5.4",
+  "s2_version": "1.5.5",
   "s2_url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s2_enricher.py",
-  "notes": "v1.5.4: 9-col A:I English Master Sheet sync, 7-col Plain Text Excel exports, hardened S2 matching, full borders + CLIP"
+  "notes": "Standardized 9-column English Master Sheet sync (A:I), fixed cell text clipping and grid borders, hardened S2 live phone enrichment updates, and preserved leading zeros across Mac & Windows."
 }
