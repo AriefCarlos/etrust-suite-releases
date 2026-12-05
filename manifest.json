@@ -1,21 +1,21 @@
 {
-  "version": "1.5.0",
-  "release_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/tag/v1.5.0",
+  "version": "1.5.4",
+  "release_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/tag/v1.5.4",
   "s1": {
-    "version": "1.5.0",
+    "version": "1.5.4",
     "url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s1_extractor.py",
-    "mac_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.0/ETrust_S1_Only_Mac_App.zip",
-    "win_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.0/ETrust_S1_Only_Win_App.zip"
+    "mac_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.4/ETrust_S1_Only_Mac_App.zip",
+    "win_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.4/ETrust_S1_Only_Win_App.zip"
   },
   "s2": {
-    "version": "1.5.0",
+    "version": "1.5.4",
     "url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s2_enricher.py",
-    "mac_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.0/ETrust_S2_Only_Mac_App.zip",
-    "win_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.0/ETrust_S2_Only_Win_App.zip"
+    "mac_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.4/ETrust_S2_Only_Mac_App.zip",
+    "win_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.4/ETrust_S2_Only_Win_App.zip"
   },
-  "s1_version": "1.5.0",
+  "s1_version": "1.5.4",
   "s1_url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s1_extractor.py",
-  "s2_version": "1.5.0",
+  "s2_version": "1.5.4",
   "s2_url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s2_enricher.py",
-  "notes": "Normal unblocked S1 extraction (empty-row loop fix), info-only S3 Excel duplicate alerts, automatic 5-tab S1/S2 Master Google Sheet sync (EXTRACTED CD MASTER) with S2 in-place replace & Drive JSON registry"
+  "notes": "v1.5.4: 9-col A:I English Master Sheet sync, 7-col Plain Text Excel exports, hardened S2 matching, full borders + CLIP"
 }

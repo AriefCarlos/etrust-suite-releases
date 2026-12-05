@@ -1984,21 +1984,48 @@ def _send_info_only_excel_dup_check(start_num, end_num, session_code):
             pass
     threading.Thread(target=_w, daemon=True).start()
 
+def _normalize_malaysian_ic(val):
+    s = "" if val is None else str(val).strip()
+    if not s or s.lower() in ("nan", "none"):
+        return ""
+    if s.startswith("'"):
+        s = s[1:].strip()
+    if re.fullmatch(r"\d+\.0+", s):
+        s = s.split(".", 1)[0]
+    if re.search(r"[A-Za-z]", s):
+        return s
+    digits = re.sub(r"[^0-9]", "", s)
+    if not digits:
+        return s
+    if 9 <= len(digits) <= 11:
+        return digits.zfill(12)
+    return digits if len(digits) == 12 else s
+
+def _clean_text_id(val):
+    s = "" if val is None else str(val).strip()
+    if not s or s.lower() in ("nan", "none"):
+        return ""
+    if s.startswith("'"):
+        s = s[1:].strip()
+    if re.fullmatch(r"\d+\.0+", s):
+        s = s.split(".", 1)[0]
+    return s
+
 def _push_s1_batch_to_master_sheet(records, batch_label, date_str, who_name, excel_filename):
     """Automatically push completed S1 batch rows (A:G + metadata) to EXTRACTED CD MASTER via S3 -> Cloud Relay."""
     if not records:
         return
     rows_payload = []
     for r in records:
-        cid = str(r.get("Customer ID") or "").strip()
+        cid = _clean_text_id(r.get("Customer ID") or r.get("CUSTOMER ID"))
         if not cid:
             continue
         rows_payload.append([
             cid,
-            str(r.get("Order Number") or "").strip(),
-            str(r.get("Customer Name") or "").strip(),
-            str(r.get("NRIC") or "").strip(),
-            str(r.get("Product") or "").strip(),
+            _clean_text_id(r.get("Order Number") or r.get("ORDER NUMBER")),
+            str(r.get("Customer Name") or r.get("CUSTOMER NAME") or "").strip(),
+            _normalize_malaysian_ic(r.get("NRIC") or r.get("CUSTOMER IC")),
+            str(r.get("Product") or r.get("PRODUCT") or "").strip(),
             "",
             "",
         ])
@@ -2327,46 +2354,48 @@ def _infer_s1_meta_from_filename(fn):
     return d_val, b_val, e_val
 
 def _build_gsheets_tsv_from_df(df, fallback_filename="", fallback_extractor=""):
-    """Headerless Master Sheet TSV (8 fixed columns: Customer ID, Order Number, Customer Name, NRIC, Product, Date, Batch, Extractor)."""
-    cols = ["Customer ID", "Order Number", "Customer Name", "NRIC", "Product", "Date", "Batch", "Extractor"]
-    inf_d, inf_b, inf_e = _infer_s1_meta_from_filename(fallback_filename)
-    def_ext = inf_e or fallback_extractor or _resolve_first_name()
+    """Headerless Master Sheet TSV (exact 9 fixed columns A:I matching EXTRACTED CD MASTER:
+    CUSTOMER ID, ORDER NUMBER, CUSTOMER NAME, CUSTOMER IC, PRODUCT, TELEPHONE 1, TELEPHONE 2, DATE, BATCH NUMBER)."""
+    inf_d, inf_b, _ = _infer_s1_meta_from_filename(fallback_filename)
     df = df.copy()
-    for c in cols:
-        if c not in df.columns:
-            if c == "Date":
-                df[c] = inf_d or datetime.now().strftime("%Y-%m-%d")
-            elif c == "Batch":
-                df[c] = inf_b
-            elif c == "Extractor":
-                df[c] = def_ext
-            else:
-                df[c] = ""
-    df = df[cols].fillna("")
+    raw_cols = [str(c).strip() for c in df.columns]
+    lmap = {c.lower(): c for c in raw_cols}
+
+    def _pick(aliases, default_val=""):
+        for a in aliases:
+            if a in lmap:
+                return df[lmap[a]].astype(str).fillna("")
+        return pd.Series([default_val] * len(df), index=df.index)
+
+    out_df = pd.DataFrame(index=df.index)
+    out_df["CUSTOMER ID"] = _pick(["customer id", "cust id", "id"])
+    out_df["ORDER NUMBER"] = _pick(["order number", "order no"])
+    out_df["CUSTOMER NAME"] = _pick(["customer name", "name"])
+    out_df["CUSTOMER IC"] = _pick(["customer ic", "nric", "ic"])
+    out_df["PRODUCT"] = _pick(["product", "model"])
+    out_df["TELEPHONE 1"] = _pick(["telephone 1", "tel 1", "tel1", "phone 1"])
+    out_df["TELEPHONE 2"] = _pick(["telephone 2", "tel 2", "tel2", "phone 2"])
+    out_df["DATE"] = _pick(["date", "tarikh"], inf_d or datetime.now().strftime("%Y-%m-%d"))
+    out_df["BATCH NUMBER"] = _pick(["batch number", "batch", "nombor batch"], inf_b)
+
     lines = []
-    for row_vals in df.itertuples(index=False):
+    for row_vals in out_df.itertuples(index=False):
         out_cells = []
-        for idx_c, raw_v in enumerate(row_vals[:8]):
-            v = "" if raw_v is None else str(raw_v).strip()
-            if v.lower() == "nan":
+        for idx_c, raw_v in enumerate(row_vals[:9]):
+            v = _clean_text_id(raw_v) if idx_c in (0, 1) else ("" if raw_v is None else str(raw_v).strip())
+            if v.lower() in ("nan", "none"):
                 v = ""
-            if v.endswith(".0") and v[:-2].isdigit():
-                v = v[:-2]
             if idx_c == 7 and not v:
-                v = def_ext
-            elif idx_c == 5 and not v:
                 v = inf_d or datetime.now().strftime("%Y-%m-%d")
-            elif idx_c == 6 and not v:
+            elif idx_c == 8 and not v:
                 v = inf_b
             if idx_c == 3 and v:
-                digits = re.sub(r"[^0-9]", "", v)
-                if digits and len(digits) < 12:
-                    v = digits.zfill(12)
-                elif len(digits) == 12:
-                    v = digits
-                v = "'" + v
-            elif idx_c in (0, 1) and v and v.isdigit():
-                v = "'" + v
+                v = "'" + _normalize_malaysian_ic(v)
+            elif idx_c in (0, 1, 5, 6) and v:
+                if idx_c in (0, 1) and v.isdigit():
+                    v = "'" + v
+                elif idx_c in (5, 6):
+                    v = "'" + v.lstrip("'")
             out_cells.append(v.replace("\t", " ").replace("\r", " ").replace("\n", " "))
         lines.append("\t".join(out_cells))
     return "\n".join(lines), len(lines)
@@ -2432,29 +2461,69 @@ def get_next_excel_run_num():
         max_num = max(max_num, len(state.get("history", [])))
     return max_num + 1
 
+S1_STD_HEADERS = [
+    "CUSTOMER ID",
+    "ORDER NUMBER",
+    "CUSTOMER NAME",
+    "CUSTOMER IC",
+    "PRODUCT",
+    "TELEPHONE 1",
+    "TELEPHONE 2",
+]
+
 def save_to_excel(records, filepath, mirror_desktop=True, batch_date="", batch_label="", extractor_name=""):
-    cols = ["Customer ID", "Order Number", "Customer Name", "NRIC", "Product", "Date", "Batch", "Extractor"]
-    df = pd.DataFrame(records)
-    d_default = batch_date or datetime.now().strftime("%Y-%m-%d")
-    ext_default = extractor_name or _resolve_first_name()
-    for c in cols:
-        if c not in df.columns:
-            if c == "Date":
-                df[c] = d_default
-            elif c == "Batch":
-                df[c] = batch_label
-            elif c == "Extractor":
-                df[c] = ext_default
-            else:
-                df[c] = ""
-    if batch_date:
-        df["Date"] = batch_date
-    if batch_label:
-        df["Batch"] = batch_label
-    if ext_default:
-        df["Extractor"] = ext_default
-    df = df[cols]
-    df.to_excel(filepath, index=False)
+    """Write standardized 7-column A:G Plain Text (@) Excel workbook (Calibri 11, Center/Middle, All Borders)."""
+    import shutil
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, Side
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+
+    font_hdr = Font(name="Calibri", size=11, bold=True)
+    font_cell = Font(name="Calibri", size=11, bold=False)
+    align_center = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    thin = Side(border_style="thin", color="000000")
+    border_all = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    ws.append(S1_STD_HEADERS)
+    for col_i in range(1, 8):
+        c = ws.cell(row=1, column=col_i)
+        c.data_type = "s"
+        c.number_format = "@"
+        c.font = font_hdr
+        c.alignment = align_center
+        c.border = border_all
+
+    for r_idx, rec in enumerate(records or [], start=2):
+        if isinstance(rec, dict):
+            cid = _clean_text_id(rec.get("Customer ID") or rec.get("CUSTOMER ID"))
+            ono = _clean_text_id(rec.get("Order Number") or rec.get("ORDER NUMBER"))
+            cname = str(rec.get("Customer Name") or rec.get("CUSTOMER NAME") or "").strip()
+            ic = _normalize_malaysian_ic(rec.get("NRIC") or rec.get("CUSTOMER IC"))
+            prod = str(rec.get("Product") or rec.get("PRODUCT") or "").strip()
+            tel1 = str(rec.get("TELEPHONE 1") or rec.get("TEL1") or "").strip()
+            tel2 = str(rec.get("TELEPHONE 2") or rec.get("TEL2") or "").strip()
+        else:
+            cid = ono = cname = ic = prod = tel1 = tel2 = ""
+        row_vals = [cid, ono, cname, ic, prod, tel1, tel2]
+        for col_i, val in enumerate(row_vals, start=1):
+            c = ws.cell(row=r_idx, column=col_i, value=str(val))
+            c.data_type = "s"
+            c.number_format = "@"
+            c.font = font_cell
+            c.alignment = align_center
+            c.border = border_all
+
+    widths = {1: 15, 2: 15, 3: 30, 4: 18, 5: 34, 6: 18, 7: 18}
+    for col_i, w in widths.items():
+        ws.column_dimensions[ws.cell(row=1, column=col_i).column_letter].width = w
+
+    tmp_p = filepath + ".tmp.xlsx"
+    wb.save(tmp_p)
+    os.replace(tmp_p, filepath)
+
     if mirror_desktop:
         try:
             desk_dir = os.path.expanduser("~/Desktop")
@@ -2464,7 +2533,7 @@ def save_to_excel(records, filepath, mirror_desktop=True, batch_date="", batch_l
                     desk_dir = od_desk
             if os.path.isdir(desk_dir):
                 desktop_copy = os.path.join(desk_dir, os.path.basename(filepath))
-                df.to_excel(desktop_copy, index=False)
+                shutil.copy2(filepath, desktop_copy)
         except Exception:
             pass
 

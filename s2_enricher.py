@@ -1572,15 +1572,25 @@ def _push_s2_batch_to_master_sheet(en_df, final_name, source_filenames=None):
     rows_payload = []
     for _, r in en_df.iterrows():
         cid = str(r.iloc[0] if len(r) > 0 else "").strip().lstrip("'")
-        if not cid or cid.lower() == "nan":
+        if re.fullmatch(r"\d+\.0+", cid):
+            cid = cid.split(".", 1)[0]
+        if not cid or cid.lower() in ("nan", "none"):
             continue
         vals = []
         for c_i in range(7):
             v = str(r.iloc[c_i] if c_i < len(r) else "").strip()
-            if v.lower() == "nan":
+            if v.lower() in ("nan", "none"):
                 v = ""
             if v.startswith("'"):
                 v = v[1:].strip()
+            if c_i in (0, 1) and re.fullmatch(r"\d+\.0+", v):
+                v = v.split(".", 1)[0]
+            elif c_i == 3 and v:
+                v = _normalize_malaysian_ic(v)
+            elif c_i in (5, 6) and v:
+                v = _normalize_malaysian_phone(v)
+                if v.upper() == "NEW_CUSTOMER":
+                    v = ""
             vals.append(v)
         rows_payload.append(vals)
     if not rows_payload:
@@ -1623,9 +1633,10 @@ def _push_s2_batch_to_master_sheet(en_df, final_name, source_filenames=None):
                 if cloud_url.startswith(("http://", "https://")):
                     res = _post_json_safe(cloud_url, payload, timeout=60.0, log_errors=True, label="MasterSheetS2Sync", retries=1)
             if isinstance(res, dict) and res.get("ok"):
+                upd_cnt = res.get("sheet_rows_updated", res.get("replaced_in_sheet", 0))
                 add_log(
                     f"☁️ Synced {batch_label} ({len(rows_payload)} enriched rows) to EXTRACTED CD MASTER: "
-                    f"{res.get('replaced_in_sheet', 0)} updated in SHEET, +{res.get('added_to_sheet', 0)} appended, "
+                    f"{upd_cnt} updated in SHEET, +{res.get('added_to_sheet', 0)} appended, "
                     f"{res.get('routed_to_duplicates', 0)} Duplicates, archived to S2 tab."
                 )
             elif isinstance(res, dict) and res.get("error"):
@@ -2254,12 +2265,15 @@ def ensure_seven_columns(df, source_filename=""):
     inf_ext = _infer_owner_from_filename(source_filename) or _resolve_first_name()
 
     # Extract Date, Batch & Extractor by header name if present
-    date_series = df[lower_map["date"]].astype(str) if "date" in lower_map else pd.Series([""] * len(df), index=df.index)
-    batch_series = df[lower_map["batch"]].astype(str) if "batch" in lower_map else pd.Series([""] * len(df), index=df.index)
-    ext_series = df[lower_map["extractor"]].astype(str) if "extractor" in lower_map else pd.Series([""] * len(df), index=df.index)
+    date_col = lower_map.get("date") or lower_map.get("tarikh")
+    batch_col = lower_map.get("batch number") or lower_map.get("batch") or lower_map.get("nombor batch")
+    ext_col = lower_map.get("extractor")
+    date_series = df[date_col].astype(str) if date_col else pd.Series([""] * len(df), index=df.index)
+    batch_series = df[batch_col].astype(str) if batch_col else pd.Series([""] * len(df), index=df.index)
+    ext_series = df[ext_col].astype(str) if ext_col else pd.Series([""] * len(df), index=df.index)
 
-    # Identify core base columns excluding Date/Batch/Extractor
-    non_meta_cols = [c for c in cols if c.lower() not in ("date", "batch", "extractor")]
+    # Identify core base columns excluding Date/Batch Number/Extractor
+    non_meta_cols = [c for c in cols if c.lower() not in ("date", "tarikh", "batch", "batch number", "nombor batch", "extractor")]
     base_names = ["Customer ID", "Order Number", "Customer Name", "NRIC", "Product", "TEL1", "TEL2"]
     out = pd.DataFrame(index=df.index)
 
@@ -2270,16 +2284,18 @@ def ensure_seven_columns(df, source_filename=""):
         else:
             out[base_names[i]] = ""
 
-    # Cols F & G: TEL1 & TEL2 (header-aware so Date/Batch/Extractor are never mistaken for TEL1/TEL2)
-    if "tel1" in lower_map:
-        out["TEL1"] = df[lower_map["tel1"]].astype(str)
+    # Cols F & G: TEL1 & TEL2 (header-aware across legacy & standardized 7-col headers)
+    tel1_key = next((k for k in ("telephone 1", "tel1", "tel 1", "phone 1") if k in lower_map), None)
+    tel2_key = next((k for k in ("telephone 2", "tel2", "tel 2", "phone 2") if k in lower_map), None)
+    if tel1_key:
+        out["TEL1"] = df[lower_map[tel1_key]].astype(str)
     elif len(non_meta_cols) > 5:
         out["TEL1"] = df[non_meta_cols[5]].astype(str)
     else:
         out["TEL1"] = ""
 
-    if "tel2" in lower_map:
-        out["TEL2"] = df[lower_map["tel2"]].astype(str)
+    if tel2_key:
+        out["TEL2"] = df[lower_map[tel2_key]].astype(str)
     elif len(non_meta_cols) > 6:
         out["TEL2"] = df[non_meta_cols[6]].astype(str)
     else:
@@ -2340,29 +2356,58 @@ def play_alert_bell(sound="Glass"):
 
 def _normalize_malaysian_ic(val):
     s = str(val or "").strip()
-    if not s or s.lower() == "nan":
+    if not s or s.lower() in ("nan", "none"):
         return ""
-    if s.endswith(".0"):
-        s = s[:-2]
+    if s.startswith("'"):
+        s = s[1:].strip()
+    if re.fullmatch(r"\d+\.0+", s):
+        s = s.split(".", 1)[0]
+    if re.search(r"[A-Za-z]", s):
+        return s
     digits = re.sub(r"[^0-9]", "", s)
-    if digits and len(digits) < 12:
+    if not digits:
+        return s
+    if 9 <= len(digits) <= 11:
         return digits.zfill(12)
     return digits if len(digits) == 12 else s
 
 def _normalize_malaysian_phone(val):
     s = str(val or "").strip()
-    if not s or s.upper() == "NEW_CUSTOMER":
+    if not s or s.lower() in ("nan", "none"):
+        return ""
+    if s.startswith("'"):
+        s = s[1:].strip()
+    if s.upper() == "NEW_CUSTOMER":
+        return "NEW_CUSTOMER"
+    if re.fullmatch(r"\d+\.0+", s):
+        s = s.split(".", 1)[0]
+    if re.search(r"[A-Za-z]", s):
         return s
-    if s.endswith(".0"):
-        s = s[:-2]
     digits = re.sub(r"[^0-9]", "", s)
-    if digits.startswith("60") and len(digits) in (11, 12):
-        digits = "0" + digits[2:]
-    elif len(digits) in (9, 10) and digits.startswith("1"):
-        digits = "0" + digits
-    return digits if digits else s
+    if not digits:
+        return s
+    if digits.startswith("60") and 10 <= len(digits) <= 13:
+        return "0" + digits[2:]
+    if digits.startswith("0"):
+        return digits
+    if len(digits) in (9, 10) and digits[0] == "1":
+        return "0" + digits
+    if len(digits) in (8, 9, 10) and digits[0] in ("3", "4", "5", "6", "7", "8", "9"):
+        return "0" + digits
+    return digits
+
+S2_STD_HEADERS = [
+    "CUSTOMER ID",
+    "ORDER NUMBER",
+    "CUSTOMER NAME",
+    "CUSTOMER IC",
+    "PRODUCT",
+    "TELEPHONE 1",
+    "TELEPHONE 2",
+]
 
 def save_enriched_excel(df, filepath):
+    """Write standardized 7-column A:G Plain Text (@) Excel workbook (Calibri 11, Center/Middle, All Borders)."""
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Border, Side, Font
 
@@ -2371,27 +2416,32 @@ def save_enriched_excel(df, filepath):
     ws = wb.active
     ws.title = "Sheet1"
 
-    thin_side = Side(border_style="thin", color="CBD5E1")
+    thin_side = Side(border_style="thin", color="000000")
     cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
-    header_font = Font(bold=True)
-    text_align = Alignment(horizontal="left", vertical="center", wrap_text=True)
+    header_font = Font(name="Calibri", size=11, bold=True)
+    cell_font = Font(name="Calibri", size=11, bold=False)
+    center_align = Alignment(horizontal="center", vertical="center", wrap_text=True)
 
-    headers = [str(c) for c in df.columns]
-    ws.append(headers)
-    for col_idx in range(1, len(headers) + 1):
+    ws.append(S2_STD_HEADERS)
+    for col_idx in range(1, 8):
         c = ws.cell(row=1, column=col_idx)
         c.data_type = "s"
         c.number_format = "@"
         c.font = header_font
-        c.alignment = text_align
+        c.alignment = center_align
         c.border = cell_border
 
     for r_offset, row_vals in enumerate(df.itertuples(index=False), start=2):
-        for col_idx, raw_val in enumerate(row_vals, start=1):
+        for col_idx in range(1, 8):
+            raw_val = row_vals[col_idx - 1] if (col_idx - 1) < len(row_vals) else ""
             val = "" if raw_val is None else str(raw_val).strip()
-            if val.lower() == "nan":
+            if val.lower() in ("nan", "none"):
                 val = ""
-            if col_idx == 4 and val:
+            if val.startswith("'"):
+                val = val[1:].strip()
+            if col_idx in (1, 2) and re.fullmatch(r"\d+\.0+", val):
+                val = val.split(".", 1)[0]
+            elif col_idx == 4 and val:
                 val = _normalize_malaysian_ic(val)
             elif col_idx in (6, 7) and val:
                 val = _normalize_malaysian_phone(val)
@@ -2399,14 +2449,14 @@ def save_enriched_excel(df, filepath):
             cell = ws.cell(row=r_offset, column=col_idx, value=val)
             cell.data_type = "s"
             cell.number_format = "@"
-            cell.alignment = text_align
+            cell.font = cell_font
+            cell.alignment = center_align
             cell.border = cell_border
 
-    col_widths = {1: 14, 2: 14, 3: 28, 4: 18, 5: 34, 6: 18, 7: 18, 8: 14, 9: 12}
+    col_widths = {1: 15, 2: 15, 3: 30, 4: 18, 5: 34, 6: 18, 7: 18}
     for col_idx, width in col_widths.items():
-        if col_idx <= len(headers):
-            col_letter = ws.cell(row=1, column=col_idx).column_letter
-            ws.column_dimensions[col_letter].width = width
+        col_letter = ws.cell(row=1, column=col_idx).column_letter
+        ws.column_dimensions[col_letter].width = width
 
     wb.save(filepath)
 
@@ -5149,9 +5199,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             lines = []
             for row_vals in target_df.itertuples(index=False):
                 out_cells = []
-                for idx_c, raw_v in enumerate(row_vals[:10]):
+                for idx_c, raw_v in enumerate(row_vals[:9]):
                     v = "" if raw_v is None else str(raw_v).strip()
-                    if v.lower() == "nan":
+                    if v.lower() in ("nan", "none"):
                         v = ""
                     if idx_c == 3 and v:
                         v = "'" + _normalize_malaysian_ic(v)
