@@ -8,6 +8,9 @@ import time
 import json
 import uuid
 import hmac
+import ssl
+import atexit
+import random
 import socket
 import shutil
 import zipfile
@@ -18,11 +21,53 @@ import hashlib
 import traceback
 import threading
 import subprocess
+import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
+
+# Force UTF-8 stdio on Windows so emojis/Malay characters never trigger cp1252 UnicodeEncodeError
+for _stdio_name in ("stdout", "stderr"):
+    _stdio_stream = getattr(sys, _stdio_name, None)
+    if _stdio_stream is not None and hasattr(_stdio_stream, "reconfigure"):
+        try:
+            _stdio_stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+# Built-in Windows "caffeinate" keep-awake (screen can turn off & rest; system & Wi-Fi stay awake)
+_WIN_ES_CONTINUOUS = 0x80000000
+_WIN_ES_SYSTEM_REQUIRED = 0x00000001
+_win_keep_awake_warned = [False]
+
+def _win_keep_awake_refresh(enable=True):
+    """Prevent Windows sleep while allowing display power-off (no ES_DISPLAY_REQUIRED)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        flags = (_WIN_ES_CONTINUOUS | _WIN_ES_SYSTEM_REQUIRED) if enable else _WIN_ES_CONTINUOUS
+        res = ctypes.windll.kernel32.SetThreadExecutionState(flags)
+        return bool(res)
+    except Exception as e:
+        if not _win_keep_awake_warned[0]:
+            _win_keep_awake_warned[0] = True
+            print(f"[KeepAwake] Windows SetThreadExecutionState warning: {e}", flush=True)
+        return False
+
+def _start_windows_keep_awake_daemon():
+    if sys.platform != "win32":
+        return
+    _win_keep_awake_refresh(True)
+    atexit.register(_win_keep_awake_refresh, False)
+    def _ka_loop():
+        while True:
+            time.sleep(30.0)
+            _win_keep_awake_refresh(True)
+    threading.Thread(target=_ka_loop, daemon=True).start()
 
 # Force Playwright browsers into a writable user cache directory BEFORE importing playwright
 # so frozen PyInstaller .app/.exe builds (and macOS AppTranslocation) never default to
@@ -49,6 +94,8 @@ PORT = 8765
 _IS_FROZEN = bool(getattr(sys, "frozen", False))
 BUNDLE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 BASE_DIR = (os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "ETrust_Suite", "ETrust_Extractor_S1") if sys.platform.startswith("win") else os.path.expanduser("~/ETrust_Suite/ETrust_Extractor_S1")) if _IS_FROZEN else os.path.dirname(os.path.abspath(__file__))
+if not _IS_FROZEN and sys.platform.startswith("win"):
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 EXCEL_DIR = os.path.join(BASE_DIR, "Excel_Files")
 LICENSE_FILE = os.path.join(BASE_DIR, "license.txt")
 HISTORY_FILE = os.path.join(BASE_DIR, "session_history.json")
@@ -249,6 +296,7 @@ def _load_telemetry_config():
     candidates = [
         os.path.join(BASE_DIR, "telemetry_config.json"),
         os.path.join(BUNDLE_DIR, "telemetry_config.json"),
+        os.path.abspath(os.path.join(BASE_DIR, "..", "ETrust_Admin_Key_Gen", "telemetry_config.json")),
         os.path.expanduser("~/Desktop/ETrust_Admin_Key_Gen/telemetry_config.json"),
     ]
     merged = {
@@ -285,19 +333,25 @@ def _load_telemetry_config():
         merged["relay_secret"] = DEFAULT_RELAY_SECRET
     return merged
 
+DEFAULT_UPDATE_MANIFEST_URL = "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/manifest.json"
+
 def _load_version_info():
-    info = {"version": "1.0.0", "update_manifest_url": ""}
-    if os.path.exists(VERSION_FILE):
-        try:
-            with open(VERSION_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                if data.get("version"):
-                    info["version"] = str(data["version"]).strip()
-                if "update_manifest_url" in data:
-                    info["update_manifest_url"] = str(data.get("update_manifest_url") or "").strip()
-        except Exception:
-            pass
+    info = {"version": "1.0.0", "update_manifest_url": DEFAULT_UPDATE_MANIFEST_URL}
+    for cand in (os.path.join(BUNDLE_DIR, "version.json"), VERSION_FILE):
+        if cand and os.path.exists(cand):
+            try:
+                with open(cand, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    if data.get("version"):
+                        info["version"] = str(data["version"]).strip()
+                    mu = str(data.get("update_manifest_url") or "").strip()
+                    if mu:
+                        info["update_manifest_url"] = mu
+            except Exception:
+                pass
+    if not info.get("update_manifest_url"):
+        info["update_manifest_url"] = DEFAULT_UPDATE_MANIFEST_URL
     return info
 
 def _parse_semver(ver_str):
@@ -567,27 +621,168 @@ def _launch_browser_with_fallback(p, headless=False, slow_mo=50, args=None):
         args=launch_args,
     )
 
-def check_for_update():
-    info = _load_version_info()
-    cur_ver = info["version"]
-    manifest_url = info["update_manifest_url"]
-    if not manifest_url:
-        return {
-            "ok": True,
-            "configured": False,
-            "current_version": cur_ver,
-            "latest_version": cur_ver,
-            "update_available": False,
-            "download_url": "",
-            "notes": "",
-            "message": f"Running v{cur_ver} (Latest). Add update_manifest_url in version.json to enable GitHub auto-updates.",
-        }
+def _build_ssl_context():
+    """Create a verified SSL context preferring certifi CA bundle (macOS/Windows frozen builds) with system CA fallbacks."""
+    ca_candidates = []
     try:
-        req = urllib.request.Request(manifest_url, headers={"User-Agent": "ETrust-S1-Updater/1.0"}, method="GET")
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
-            manifest = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        import certifi  # type: ignore
+        c_path = certifi.where()
+        if c_path:
+            ca_candidates.append(c_path)
+    except Exception:
+        pass
+    for rel in (os.path.join("certifi", "cacert.pem"), "cacert.pem"):
+        p = os.path.join(BUNDLE_DIR, rel)
+        if p not in ca_candidates:
+            ca_candidates.append(p)
+    for sys_ca in (
+        "/etc/ssl/cert.pem",
+        "/private/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/usr/local/etc/openssl/cert.pem",
+        "/opt/homebrew/etc/openssl@3/cert.pem",
+    ):
+        if sys_ca not in ca_candidates:
+            ca_candidates.append(sys_ca)
+    for cafile in ca_candidates:
+        try:
+            if cafile and os.path.isfile(cafile) and os.path.getsize(cafile) > 0:
+                return ssl.create_default_context(cafile=cafile)
+        except Exception:
+            continue
+    try:
+        return ssl.create_default_context()
+    except Exception:
+        return None
+
+
+def _classify_update_error(exc, action="Update check"):
+    """Return (error_code, human_readable_message) for remote updater exceptions."""
+    if isinstance(exc, urllib.error.HTTPError):
+        code = getattr(exc, "code", 0) or 0
+        reason = str(getattr(exc, "reason", "") or "").strip()
+        hdrs = getattr(exc, "headers", None)
+        rl_rem = ""
+        try:
+            if hdrs is not None:
+                rl_rem = str(hdrs.get("X-RateLimit-Remaining", "") or "").strip()
+        except Exception:
+            pass
+        body_snip = ""
+        try:
+            body_snip = exc.read(300).decode("utf-8", errors="ignore").lower()
+        except Exception:
+            pass
+        if code in (403, 429) and (rl_rem == "0" or "rate limit" in body_snip or code == 429):
+            return "rate_limit", f"GitHub API rate limit reached (HTTP {code}) — please wait a few minutes and try again."
+        if code == 404:
+            return "http_404", f"Remote update file not found on GitHub (HTTP 404)."
+        if 500 <= code <= 599:
+            return "http_5xx", f"GitHub server temporarily unavailable (HTTP {code}) — please try again shortly."
+        return f"http_{code}", f"GitHub returned HTTP {code}" + (f" ({reason})" if reason else "") + "."
+
+    if isinstance(exc, (ssl.SSLCertVerificationError, ssl.SSLError)):
+        detail = str(exc).strip()[:160]
+        return "ssl_error", f"SSL certificate verification failed contacting GitHub ({detail}). Check system clock, VPN, or firewall."
+
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return "timeout", "GitHub request timed out — check your internet connection and try again."
+
+    if isinstance(exc, socket.gaierror):
+        return "dns_error", "No internet connection or DNS error — unable to reach GitHub."
+
+    if isinstance(exc, urllib.error.URLError):
+        inner = getattr(exc, "reason", None)
+        if isinstance(inner, (ssl.SSLCertVerificationError, ssl.SSLError)):
+            detail = str(inner).strip()[:160]
+            return "ssl_error", f"SSL certificate verification failed contacting GitHub ({detail}). Check system clock, VPN, or firewall."
+        if isinstance(inner, (socket.timeout, TimeoutError)) or "timed out" in str(inner).lower():
+            return "timeout", "GitHub request timed out — check your internet connection and try again."
+        if isinstance(inner, socket.gaierror):
+            return "dns_error", "No internet connection or DNS error — unable to reach GitHub."
+        r_str = str(inner or exc).strip()
+        r_low = r_str.lower()
+        if "unknown url type: https" in r_low:
+            return "ssl_unavailable", "HTTPS/SSL runtime is unavailable in this app bundle — please install the latest release package."
+        if "certificate verify failed" in r_low or "ssl" in r_low:
+            return "ssl_error", f"SSL error contacting GitHub ({r_str[:160]}). Check system clock, VPN, or firewall."
+        if "nodename nor servname" in r_low or "getaddrinfo failed" in r_low or "temporary failure in name resolution" in r_low:
+            return "dns_error", "No internet connection or DNS error — unable to reach GitHub."
+        return "network_error", f"Cannot reach GitHub update server ({r_str[:160]}). Check your internet connection."
+
+    if isinstance(exc, (json.JSONDecodeError, ValueError)):
+        return "parse_error", "Received invalid update manifest JSON from GitHub."
+
+    msg = str(exc).strip()[:200] or type(exc).__name__
+    return "unknown_error", f"{action} failed: {msg}"
+
+
+def check_for_update():
+    cur_ver = "1.0.0"
+    try:
+        info = _load_version_info()
+        cur_ver = str(info.get("version") or "1.0.0").strip()
+        manifest_url = str(info.get("update_manifest_url") or DEFAULT_UPDATE_MANIFEST_URL).strip()
+        if not manifest_url:
+            return {
+                "ok": True,
+                "configured": False,
+                "current_version": cur_ver,
+                "latest_version": cur_ver,
+                "update_available": False,
+                "download_url": "",
+                "notes": "",
+                "message": f"Running v{cur_ver} (Latest). Add update_manifest_url in version.json to enable GitHub auto-updates.",
+            }
+        # Append cache-buster so GitHub raw CDN never serves a stale manifest right after release
+        parts = urllib.parse.urlsplit(manifest_url)
+        q_pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+        q_pairs = [(k, v) for (k, v) in q_pairs if k != "_cb"]
+        q_pairs.append(("_cb", str(int(time.time()))))
+        fetch_url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(q_pairs), parts.fragment))
+
+        req = urllib.request.Request(
+            fetch_url,
+            headers={
+                "User-Agent": f"ETrust-S1-Updater/{cur_ver}",
+                "Accept": "application/json, text/plain, */*",
+                "Cache-Control": "no-cache",
+                "Pragma": "no-cache",
+            },
+            method="GET",
+        )
+        ssl_ctx = _build_ssl_context()
+        open_kw = {"timeout": 12.0}
+        if ssl_ctx is not None:
+            open_kw["context"] = ssl_ctx
+        with urllib.request.urlopen(req, **open_kw) as resp:
+            status = getattr(resp, "status", 200) or 200
+            raw_body = resp.read().decode("utf-8", errors="replace").strip()
+        if status >= 400:
+            return {
+                "ok": False,
+                "configured": True,
+                "current_version": cur_ver,
+                "error_code": f"http_{status}",
+                "error": f"GitHub returned HTTP {status} when fetching update manifest.",
+            }
+        if not raw_body:
+            return {
+                "ok": False,
+                "configured": True,
+                "current_version": cur_ver,
+                "error_code": "empty_manifest",
+                "error": "Remote update manifest was empty.",
+            }
+        manifest = json.loads(raw_body)
         if not isinstance(manifest, dict):
-            return {"ok": False, "error": "Invalid update manifest format."}
+            return {
+                "ok": False,
+                "configured": True,
+                "current_version": cur_ver,
+                "error_code": "parse_error",
+                "error": "Invalid update manifest format (expected JSON object).",
+            }
         s1_obj = manifest.get("s1") if isinstance(manifest.get("s1"), dict) else {}
         latest = str(s1_obj.get("version") or manifest.get("s1_version") or manifest.get("version") or manifest.get("tag_name") or cur_ver).strip().lstrip("vV")
         rel_url = str(manifest.get("release_url") or "https://github.com/AriefCarlos/etrust-suite-releases/releases/latest").strip()
@@ -619,11 +814,13 @@ def check_for_update():
             "message": f"Update v{latest} available!" if avail else f"You are up to date (v{cur_ver}).",
         }
     except Exception as e:
+        err_code, err_msg = _classify_update_error(e, action="Update check")
         return {
             "ok": False,
             "configured": True,
             "current_version": cur_ver,
-            "error": f"Update check failed: {e}",
+            "error_code": err_code,
+            "error": err_msg,
         }
 
 _active_http_server = [None]
@@ -638,105 +835,113 @@ def _apply_frozen_binary_update(dl_url, target_ver, info):
         return {"ok": True, "version": target_ver or info["version"], "message": f"Opened download page for v{target_ver}."}
     try:
         req = urllib.request.Request(dl_url, headers={"User-Agent": "ETrust-S1-Updater/1.0"}, method="GET")
-        with urllib.request.urlopen(req, timeout=60.0) as resp:
+        ssl_ctx = _build_ssl_context()
+        open_kw = {"timeout": 60.0}
+        if ssl_ctx is not None:
+            open_kw["context"] = ssl_ctx
+        with urllib.request.urlopen(req, **open_kw) as resp:
             zip_bytes = resp.read()
     except Exception as e:
+        _, err_msg = _classify_update_error(e, action="Update download")
         rel_fallback = "https://github.com/AriefCarlos/etrust-suite-releases/releases/latest"
         try:
             webbrowser.open(rel_fallback)
         except Exception:
             pass
-        return {"ok": False, "error": f"Could not download compiled update package ({e}). Opened Releases page instead."}
+        return {"ok": False, "error": f"{err_msg} Opened GitHub Releases page instead."}
 
-    tmp_dir = tempfile.mkdtemp(prefix="etrust_s1_upd_")
-    zip_path = os.path.join(tmp_dir, "update.zip")
-    with open(zip_path, "wb") as f:
-        f.write(zip_bytes)
+    try:
+        tmp_dir = tempfile.mkdtemp(prefix="etrust_s1_upd_")
+        zip_path = os.path.join(tmp_dir, "update.zip")
+        with open(zip_path, "wb") as f:
+            f.write(zip_bytes)
 
-    if sys.platform.startswith("win"):
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            exe_member = next((n for n in zf.namelist() if n.lower().endswith("etrust_s1_extractor.exe")), None)
-            if not exe_member:
-                return {"ok": False, "error": "Downloaded zip did not contain ETrust_S1_Extractor.exe."}
-            new_exe = os.path.join(tmp_dir, "ETrust_S1_Extractor.exe")
-            with zf.open(exe_member) as src, open(new_exe, "wb") as dst:
-                shutil.copyfileobj(src, dst)
-        cur_exe = os.path.abspath(sys.executable)
-        bat_path = os.path.join(tmp_dir, "apply_s1_update.bat")
-        with open(bat_path, "w", encoding="utf-8") as bf:
-            bf.write(
-                "@echo off\r\n"
-                "timeout /t 2 /nobreak >nul\r\n"
-                f'move /Y "{new_exe}" "{cur_exe}" >nul\r\n'
-                f'start "" "{cur_exe}"\r\n'
-                'del "%~f0"\r\n'
+        if sys.platform.startswith("win"):
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                exe_member = next((n for n in zf.namelist() if n.lower().endswith("etrust_s1_extractor.exe")), None)
+                if not exe_member:
+                    return {"ok": False, "error": "Downloaded zip did not contain ETrust_S1_Extractor.exe."}
+                new_exe = os.path.join(tmp_dir, "ETrust_S1_Extractor.exe")
+                with zf.open(exe_member) as src, open(new_exe, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+            cur_exe = os.path.abspath(sys.executable)
+            bat_path = os.path.join(tmp_dir, "apply_s1_update.bat")
+            with open(bat_path, "w", encoding="utf-8") as bf:
+                bf.write(
+                    "@echo off\r\n"
+                    "timeout /t 2 /nobreak >nul\r\n"
+                    f'move /Y "{new_exe}" "{cur_exe}" >nul\r\n'
+                    f'start "" "{cur_exe}"\r\n'
+                    'del "%~f0"\r\n'
+                )
+            if target_ver:
+                info["version"] = target_ver
+                with open(VERSION_FILE, "w", encoding="utf-8") as vf:
+                    json.dump(info, vf, indent=2)
+            def _win_restart():
+                time.sleep(0.8)
+                try:
+                    if _active_http_server[0] is not None:
+                        _active_http_server[0].server_close()
+                except Exception:
+                    pass
+                subprocess.Popen(["cmd", "/c", bat_path], creationflags=0x08000000)
+                os._exit(0)
+            threading.Thread(target=_win_restart, daemon=True).start()
+            return {"ok": True, "version": target_ver or info["version"], "message": f"Updating ETrust_S1_Extractor.exe to v{target_ver}..."}
+
+        # macOS compiled .app self-update
+        ext_dir = os.path.join(tmp_dir, "extracted")
+        os.makedirs(ext_dir, exist_ok=True)
+        subprocess.run(["ditto", "-x", "-k", zip_path, ext_dir], check=True)
+        new_app = ""
+        for root_d, dirs, _ in os.walk(ext_dir):
+            for d in dirs:
+                if d == "ETrust_S1_Extractor.app":
+                    new_app = os.path.join(root_d, d)
+                    break
+            if new_app:
+                break
+        if not new_app:
+            return {"ok": False, "error": "Downloaded Mac zip did not contain ETrust_S1_Extractor.app."}
+        cur_app = os.path.abspath(sys.executable)
+        while cur_app != "/" and not cur_app.endswith(".app"):
+            cur_app = os.path.dirname(cur_app)
+        if not cur_app.endswith(".app"):
+            return {"ok": False, "error": "Could not locate active .app bundle path."}
+        # If launched from read-only macOS AppTranslocation, install updated .app cleanly into Desktop
+        target_app = cur_app
+        if "/AppTranslocation/" in cur_app or not os.access(os.path.dirname(cur_app), os.W_OK):
+            target_app = os.path.expanduser("~/Desktop/ETrust_S1_Extractor.app")
+        sh_path = os.path.join(tmp_dir, "apply_s1_update.sh")
+        with open(sh_path, "w", encoding="utf-8") as sf:
+            sf.write(
+                "#!/bin/bash\n"
+                "sleep 1.5\n"
+                f'rm -rf "{target_app}"\n'
+                f'mv "{new_app}" "{target_app}"\n'
+                f'xattr -cr "{target_app}" 2>/dev/null || true\n'
+                f'open "{target_app}"\n'
+                f'rm -rf "{tmp_dir}"\n'
             )
+        os.chmod(sh_path, 0o755)
         if target_ver:
             info["version"] = target_ver
             with open(VERSION_FILE, "w", encoding="utf-8") as vf:
                 json.dump(info, vf, indent=2)
-        def _win_restart():
+        def _mac_restart():
             time.sleep(0.8)
             try:
                 if _active_http_server[0] is not None:
                     _active_http_server[0].server_close()
             except Exception:
                 pass
-            subprocess.Popen(["cmd", "/c", bat_path], creationflags=0x08000000)
+            subprocess.Popen(["/bin/bash", sh_path], start_new_session=True)
             os._exit(0)
-        threading.Thread(target=_win_restart, daemon=True).start()
-        return {"ok": True, "version": target_ver or info["version"], "message": f"Updating ETrust_S1_Extractor.exe to v{target_ver}..."}
-
-    # macOS compiled .app self-update
-    ext_dir = os.path.join(tmp_dir, "extracted")
-    os.makedirs(ext_dir, exist_ok=True)
-    subprocess.run(["ditto", "-x", "-k", zip_path, ext_dir], check=True)
-    new_app = ""
-    for root_d, dirs, _ in os.walk(ext_dir):
-        for d in dirs:
-            if d == "ETrust_S1_Extractor.app":
-                new_app = os.path.join(root_d, d)
-                break
-        if new_app:
-            break
-    if not new_app:
-        return {"ok": False, "error": "Downloaded Mac zip did not contain ETrust_S1_Extractor.app."}
-    cur_app = os.path.abspath(sys.executable)
-    while cur_app != "/" and not cur_app.endswith(".app"):
-        cur_app = os.path.dirname(cur_app)
-    if not cur_app.endswith(".app"):
-        return {"ok": False, "error": "Could not locate active .app bundle path."}
-    # If launched from read-only macOS AppTranslocation, install updated .app cleanly into Desktop
-    target_app = cur_app
-    if "/AppTranslocation/" in cur_app or not os.access(os.path.dirname(cur_app), os.W_OK):
-        target_app = os.path.expanduser("~/Desktop/ETrust_S1_Extractor.app")
-    sh_path = os.path.join(tmp_dir, "apply_s1_update.sh")
-    with open(sh_path, "w", encoding="utf-8") as sf:
-        sf.write(
-            "#!/bin/bash\n"
-            "sleep 1.5\n"
-            f'rm -rf "{target_app}"\n'
-            f'mv "{new_app}" "{target_app}"\n'
-            f'xattr -cr "{target_app}" 2>/dev/null || true\n'
-            f'open "{target_app}"\n'
-            f'rm -rf "{tmp_dir}"\n'
-        )
-    os.chmod(sh_path, 0o755)
-    if target_ver:
-        info["version"] = target_ver
-        with open(VERSION_FILE, "w", encoding="utf-8") as vf:
-            json.dump(info, vf, indent=2)
-    def _mac_restart():
-        time.sleep(0.8)
-        try:
-            if _active_http_server[0] is not None:
-                _active_http_server[0].server_close()
-        except Exception:
-            pass
-        subprocess.Popen(["/bin/bash", sh_path], start_new_session=True)
-        os._exit(0)
-    threading.Thread(target=_mac_restart, daemon=True).start()
-    return {"ok": True, "version": target_ver or info["version"], "message": f"Updating ETrust_S1_Extractor.app to v{target_ver}..."}
+        threading.Thread(target=_mac_restart, daemon=True).start()
+        return {"ok": True, "version": target_ver or info["version"], "message": f"Updating ETrust_S1_Extractor.app to v{target_ver}..."}
+    except Exception as e:
+        return {"ok": False, "error": f"Failed to install downloaded update package: {e}"}
 
 def apply_engine_update(download_url="", new_version=""):
     with state_lock:
@@ -759,7 +964,11 @@ def apply_engine_update(download_url="", new_version=""):
         return _apply_frozen_binary_update(dl_url, target_ver, info)
     try:
         req = urllib.request.Request(dl_url, headers={"User-Agent": "ETrust-S1-Updater/1.0"}, method="GET")
-        with urllib.request.urlopen(req, timeout=15.0) as resp:
+        ssl_ctx = _build_ssl_context()
+        open_kw = {"timeout": 15.0}
+        if ssl_ctx is not None:
+            open_kw["context"] = ssl_ctx
+        with urllib.request.urlopen(req, **open_kw) as resp:
             raw_bytes = resp.read()
         new_src = raw_bytes.decode("utf-8")
         if len(new_src) < 1000 or 'APP_CODE = "S1"' not in new_src:
@@ -794,11 +1003,20 @@ def apply_engine_update(download_url="", new_version=""):
     except SyntaxError as se:
         return {"ok": False, "error": f"Update rejected (syntax check failed): {se}"}
     except Exception as e:
-        return {"ok": False, "error": f"Failed to apply update: {e}"}
+        _, err_msg = _classify_update_error(e, action="Update install")
+        return {"ok": False, "error": err_msg}
 
 _telemetry_err_ts = {}
 _client_dup_notified = {}
-_http_opener = urllib.request.build_opener(urllib.request.HTTPRedirectHandler())
+_ssl_ctx_default = _build_ssl_context()
+_http_opener = (
+    urllib.request.build_opener(
+        urllib.request.HTTPRedirectHandler(),
+        urllib.request.HTTPSHandler(context=_ssl_ctx_default),
+    )
+    if _ssl_ctx_default is not None
+    else urllib.request.build_opener(urllib.request.HTTPRedirectHandler())
+)
 
 def _log_telemetry_error(label, err):
     now = time.time()
@@ -1244,8 +1462,9 @@ def _format_telegram_html(payload):
     }
     header = badge_map.get(ev, f"ℹ️ <b>{_html.escape(ev.title())}</b>")
     name = payload.get("teammate_name") or "Unregistered"
+    _ltag = ""
     lines = [
-        f"{header} — <b>E-Trust {_html.escape(payload.get('app', 'S1'))}</b>",
+        f"{_ltag}{header} — <b>E-Trust {_html.escape(payload.get('app', 'S1'))}</b>",
         f"👤 <b>Teammate:</b> {_html.escape(name)} (<code>{_html.escape(payload.get('device_id', ''))}</code>)",
     ]
     if payload.get("app_version"):
@@ -2048,11 +2267,29 @@ def _push_s1_batch_to_master_sheet(records, batch_label, date_str, who_name, exc
                 "device_id": DEVICE_ID,
                 "rows": rows_payload,
             }
-            res = _post_json_safe(f"{s3_base}/api/master/ingest_batch", payload, timeout=60.0, log_errors=False)
-            if not (isinstance(res, dict) and res.get("ok")):
-                cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
-                if cloud_url.startswith(("http://", "https://")):
-                    res = _post_json_safe(cloud_url, payload, timeout=60.0, log_errors=True, label="MasterSheetS1Sync", retries=1)
+            backoff_delays = [2.0, 4.0, 8.0, 14.0, 22.0]
+            cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
+            res = None
+            for attempt in range(len(backoff_delays) + 1):
+                res = _post_json_safe(f"{s3_base}/api/master/ingest_batch", payload, timeout=65.0, log_errors=False)
+                if not (isinstance(res, dict) and res.get("ok")):
+                    is_s3_busy = isinstance(res, dict) and (res.get("retryable") or "relay_busy" in str(res.get("error") or "").lower())
+                    if (not is_s3_busy) and cloud_url.startswith(("http://", "https://")):
+                        res = _post_json_safe(cloud_url, payload, timeout=65.0, log_errors=(attempt == len(backoff_delays)), label="MasterSheetS1Sync", retries=0)
+                if isinstance(res, dict) and res.get("ok"):
+                    break
+                err_str = str((res or {}).get("error") or "").lower()
+                should_retry = (
+                    res is None
+                    or (isinstance(res, dict) and res.get("retryable"))
+                    or any(tok in err_str for tok in ("relay_busy", "lock", "timeout", "timed out", "temporarily", "429", "502", "503", "504", "connection"))
+                )
+                if should_retry and attempt < len(backoff_delays):
+                    wait_s = backoff_delays[attempt] + random.uniform(0.1, 0.9)
+                    add_log(f"⏳ Master Sheet lock busy — retrying S1 sync ({batch_label}) in {wait_s:.1f}s (attempt {attempt + 1}/{len(backoff_delays)})...")
+                    time.sleep(wait_s)
+                else:
+                    break
             if isinstance(res, dict) and res.get("ok"):
                 add_log(
                     f"☁️ Synced {batch_label} ({len(rows_payload)} rows) to EXTRACTED CD MASTER: "
@@ -2060,6 +2297,8 @@ def _push_s1_batch_to_master_sheet(records, batch_label, date_str, who_name, exc
                 )
             elif isinstance(res, dict) and res.get("error"):
                 add_log(f"⚠️ Master Sheet sync note: {str(res.get('error'))[:160]}")
+            else:
+                add_log(f"⚠️ Master Sheet sync note: could not reach Cloud Relay after {len(backoff_delays) + 1} attempts (Excel saved safely on disk).")
         except Exception as e:
             add_log(f"⚠️ Master Sheet sync skipped: {e}")
     threading.Thread(target=_w, daemon=True).start()
@@ -4883,33 +5122,65 @@ async function checkForUpdate() {
   const btn = document.getElementById('checkUpdateBtn');
   if (btn) { btn.disabled = true; btn.textContent = 'Checking...'; }
   try {
-    const res = await fetch('/api/check_update');
-    const data = await res.json();
-    if (!data.ok) {
-      showToast(data.error || 'Could not check for updates.', 'error', 3400);
+    let res;
+    try {
+      res = await fetch('/api/check_update', { cache: 'no-store' });
+    } catch (netErr) {
+      showToast('Local server offline — please quit and reopen the app.', 'error', 5000);
+      return;
+    }
+    let rawText = '';
+    try {
+      rawText = await res.text();
+    } catch (readErr) {
+      showToast('Local server offline — please quit and reopen the app.', 'error', 5000);
+      return;
+    }
+    let data = null;
+    try {
+      data = rawText ? JSON.parse(rawText) : null;
+    } catch (parseErr) {
+      showToast(`Update check failed (HTTP ${res.status}) — unexpected local server response.`, 'error', 5000);
+      return;
+    }
+    if (!res.ok || !data || !data.ok) {
+      const errMsg = (data && data.error)
+        ? data.error
+        : `Remote update check failed (HTTP ${res.status}).`;
+      showToast(errMsg, 'error', 5400);
       return;
     }
     if (data.update_available) {
       pendingUpdateInfo = data;
-      document.getElementById('updateModalDesc').textContent =
-        `Update v${data.current_version} → v${data.latest_version} is ready. Your license.txt, telemetry_config.json, and Excel_Files/ stay untouched.`;
-      const notesEl = document.getElementById('updateNotesBox');
-      if (data.notes) {
-        notesEl.textContent = data.notes;
-        notesEl.style.display = 'block';
-      } else {
-        notesEl.style.display = 'none';
+      const descEl = document.getElementById('updateModalDesc');
+      if (descEl) {
+        descEl.textContent =
+          `Update v${data.current_version} → v${data.latest_version} is ready. Your license.txt, telemetry_config.json, and Excel_Files/ stay untouched.`;
       }
-      document.getElementById('updateFeedback').textContent = '';
-      document.getElementById('applyUpdateBtn').disabled = false;
-      document.getElementById('applyUpdateBtn').textContent = 'Download & Restart';
-      document.getElementById('updateModal').classList.add('open');
-      showToast(`Update v${data.latest_version} available!`, 'info', 3000);
+      const notesEl = document.getElementById('updateNotesBox');
+      if (notesEl) {
+        if (data.notes) {
+          notesEl.textContent = data.notes;
+          notesEl.style.display = 'block';
+        } else {
+          notesEl.style.display = 'none';
+        }
+      }
+      const fbEl = document.getElementById('updateFeedback');
+      if (fbEl) fbEl.textContent = '';
+      const applyBtn = document.getElementById('applyUpdateBtn');
+      if (applyBtn) {
+        applyBtn.disabled = false;
+        applyBtn.textContent = 'Download & Restart';
+      }
+      const modalEl = document.getElementById('updateModal');
+      if (modalEl) modalEl.classList.add('open');
+      showToast(`Update v${data.latest_version} available!`, 'info', 3400);
     } else {
-      showToast(data.message || `Up to date (v${data.current_version}).`, 'success', 3200);
+      showToast(data.message || `Up to date (v${data.current_version}).`, 'success', 3400);
     }
   } catch (e) {
-    showToast('Update check failed — verify local server connection.', 'error', 3000);
+    showToast(`Update check error: ${(e && e.message) ? e.message : 'unexpected UI error.'}`, 'error', 5000);
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = 'Check for Update'; }
   }
@@ -4919,34 +5190,44 @@ async function applyPendingUpdate() {
   if (!pendingUpdateInfo || !pendingUpdateInfo.download_url) return;
   const btn = document.getElementById('applyUpdateBtn');
   const fb = document.getElementById('updateFeedback');
-  btn.disabled = true;
-  btn.textContent = 'Updating...';
-  fb.style.color = '#7dd3fc';
-  fb.textContent = 'Downloading & verifying new S1 engine...';
+  if (btn) { btn.disabled = true; btn.textContent = 'Updating...'; }
+  if (fb) {
+    fb.style.color = '#7dd3fc';
+    fb.textContent = 'Downloading & verifying new S1 engine...';
+  }
   try {
-    const res = await fetch('/api/apply_update', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ download_url: pendingUpdateInfo.download_url, version: pendingUpdateInfo.latest_version })
-    });
-    const out = await res.json();
-    if (out.ok) {
-      fb.style.color = '#34d399';
-      fb.textContent = out.message || 'Updated! Restarting S1...';
+    let res;
+    try {
+      res = await fetch('/api/apply_update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ download_url: pendingUpdateInfo.download_url, version: pendingUpdateInfo.latest_version })
+      });
+    } catch (netErr) {
+      const msg = 'Local server offline — please quit and reopen the app.';
+      if (fb) { fb.style.color = '#fb7185'; fb.textContent = msg; }
+      showToast(msg, 'error', 5000);
+      if (btn) { btn.disabled = false; btn.textContent = 'Download & Restart'; }
+      return;
+    }
+    const rawText = await res.text();
+    let out = null;
+    try { out = rawText ? JSON.parse(rawText) : null; } catch (e) {}
+    if (out && out.ok) {
+      if (fb) { fb.style.color = '#34d399'; fb.textContent = out.message || 'Updated! Restarting S1...'; }
       showToast(out.message || 'Update installed — restarting S1...', 'success', 4000);
       setTimeout(() => { window.location.reload(); }, 2800);
     } else {
-      fb.style.color = '#fb7185';
-      fb.textContent = out.error || 'Update failed.';
-      showToast(out.error || 'Update failed.', 'error', 3600);
-      btn.disabled = false;
-      btn.textContent = 'Download & Restart';
+      const errMsg = (out && out.error) ? out.error : `Update failed (HTTP ${res.status}).`;
+      if (fb) { fb.style.color = '#fb7185'; fb.textContent = errMsg; }
+      showToast(errMsg, 'error', 5000);
+      if (btn) { btn.disabled = false; btn.textContent = 'Download & Restart'; }
     }
   } catch (e) {
-    fb.style.color = '#fb7185';
-    fb.textContent = 'Network error applying update.';
-    btn.disabled = false;
-    btn.textContent = 'Download & Restart';
+    const msg = `Update error: ${(e && e.message) ? e.message : 'unexpected failure.'}`;
+    if (fb) { fb.style.color = '#fb7185'; fb.textContent = msg; }
+    showToast(msg, 'error', 5000);
+    if (btn) { btn.disabled = false; btn.textContent = 'Download & Restart'; }
   }
 }
 
@@ -5361,12 +5642,16 @@ class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
 class RequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args): pass
     def _send_json(self, data, status=200):
-        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
+        raw = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -5471,7 +5756,13 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "version": _load_version_info().get("version", "1.0.0"),
             })
         elif parsed.path == "/api/check_update":
-            self._send_json(check_for_update())
+            try:
+                res = check_for_update()
+                if not isinstance(res, dict):
+                    res = {"ok": False, "error_code": "server_error", "error": "Unexpected update check response format."}
+                self._send_json(res, 200)
+            except Exception as e:
+                self._send_json({"ok": False, "error_code": "server_error", "error": f"Update check internal error: {e}"}, 200)
         elif parsed.path == "/api/open_excel":
             qs = urllib.parse.parse_qs(parsed.query)
             fname = qs.get("file", [""])[0]
@@ -5541,8 +5832,13 @@ class RequestHandler(BaseHTTPRequestHandler):
             _ensure_playwright_chromium_async()
             self._send_json({"ok": True, "chromium_setup": dict(chromium_setup_state)})
         elif self.path == "/api/apply_update":
-            res = apply_engine_update(body.get("download_url", ""), body.get("version", ""))
-            self._send_json(res, 200 if res.get("ok") else 400)
+            try:
+                res = apply_engine_update(body.get("download_url", ""), body.get("version", ""))
+                if not isinstance(res, dict):
+                    res = {"ok": False, "error": "Unexpected update response format."}
+                self._send_json(res, 200 if res.get("ok") else 400)
+            except Exception as e:
+                self._send_json({"ok": False, "error": f"Failed to apply update: {e}"}, 500)
         else:
             self.send_error(404)
 
@@ -5605,6 +5901,7 @@ def _open_standalone_ui_window(port):
 
 def run_app():
     _seed_frozen_defaults()
+    _start_windows_keep_awake_daemon()
     _ensure_playwright_chromium_async()
     if _IS_FROZEN:
         if _is_port_listening_local(PORT):

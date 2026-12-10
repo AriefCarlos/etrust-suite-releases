@@ -8,6 +8,9 @@ import time
 import json
 import uuid
 import hmac
+import ssl
+import atexit
+import random
 import socket
 import shutil
 import zipfile
@@ -18,13 +21,55 @@ import hashlib
 import traceback
 import threading
 import subprocess
+import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from email.parser import BytesParser
 from email.policy import default as email_default
 from datetime import datetime, timezone
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
+
+# Force UTF-8 stdio on Windows so emojis/Malay characters never trigger cp1252 UnicodeEncodeError
+for _stdio_name in ("stdout", "stderr"):
+    _stdio_stream = getattr(sys, _stdio_name, None)
+    if _stdio_stream is not None and hasattr(_stdio_stream, "reconfigure"):
+        try:
+            _stdio_stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+# Built-in Windows "caffeinate" keep-awake (screen can turn off & rest; system & Wi-Fi stay awake)
+_WIN_ES_CONTINUOUS = 0x80000000
+_WIN_ES_SYSTEM_REQUIRED = 0x00000001
+_win_keep_awake_warned = [False]
+
+def _win_keep_awake_refresh(enable=True):
+    """Prevent Windows sleep while allowing display power-off (no ES_DISPLAY_REQUIRED)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        flags = (_WIN_ES_CONTINUOUS | _WIN_ES_SYSTEM_REQUIRED) if enable else _WIN_ES_CONTINUOUS
+        res = ctypes.windll.kernel32.SetThreadExecutionState(flags)
+        return bool(res)
+    except Exception as e:
+        if not _win_keep_awake_warned[0]:
+            _win_keep_awake_warned[0] = True
+            print(f"[KeepAwake] Windows SetThreadExecutionState warning: {e}", flush=True)
+        return False
+
+def _start_windows_keep_awake_daemon():
+    if sys.platform != "win32":
+        return
+    _win_keep_awake_refresh(True)
+    atexit.register(_win_keep_awake_refresh, False)
+    def _ka_loop():
+        while True:
+            time.sleep(30.0)
+            _win_keep_awake_refresh(True)
+    threading.Thread(target=_ka_loop, daemon=True).start()
 
 # Force Playwright browsers into a writable user cache directory BEFORE importing playwright
 # so frozen PyInstaller .app/.exe builds (and macOS AppTranslocation) never default to
@@ -51,11 +96,21 @@ PORT = 8768
 _IS_FROZEN = bool(getattr(sys, "frozen", False))
 BUNDLE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 BASE_DIR = (os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "ETrust_Suite", "ETrust_Enricher_S2") if sys.platform.startswith("win") else os.path.expanduser("~/ETrust_Suite/ETrust_Enricher_S2")) if _IS_FROZEN else os.path.dirname(os.path.abspath(__file__))
+if not _IS_FROZEN and sys.platform.startswith("win"):
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 EXCEL_DIR = os.path.join(BASE_DIR, "Excel_Files")
 S1_EXCEL_DIR = os.path.abspath(os.path.join(BASE_DIR, "..", "ETrust_Extractor_S1", "Excel_Files")) if (_IS_FROZEN or os.path.isdir(os.path.abspath(os.path.join(BASE_DIR, "..", "ETrust_Extractor_S1", "Excel_Files")))) else os.path.expanduser("~/Desktop/ETrust_Data/Excel_Files")
+if not _IS_FROZEN and sys.platform.startswith("win"):
+    _win_sib_s1 = os.path.abspath(os.path.join(BASE_DIR, "..", "ETrust_Data", "Excel_Files"))
+    if os.path.isdir(_win_sib_s1) or not os.path.isdir(S1_EXCEL_DIR):
+        S1_EXCEL_DIR = _win_sib_s1
 DESKTOP_DIR = os.path.expanduser("~/Desktop")
 LICENSE_FILE = os.path.join(BASE_DIR, "license.txt")
 ADMIN_HISTORY_FILE = os.path.expanduser("~/Desktop/ETrust_Admin_Key_Gen/key_history.json")
+if not _IS_FROZEN and sys.platform.startswith("win"):
+    _win_sib_hist = os.path.abspath(os.path.join(BASE_DIR, "..", "ETrust_Admin_Key_Gen", "key_history.json"))
+    if os.path.isfile(_win_sib_hist) or not os.path.isfile(ADMIN_HISTORY_FILE):
+        ADMIN_HISTORY_FILE = _win_sib_hist
 COUNTER_FILE = os.path.join(BASE_DIR, "session_counter.json")
 ENRICHMENT_LEDGER_FILE = os.path.join(BASE_DIR, "enrichment_state.json")
 S1_ROWS_CACHE_FILE = os.path.join(BASE_DIR, "s1_rows_cache.json")
@@ -159,6 +214,7 @@ state = {
     "stop_requested": False,
     "status_mode": "",
     "status_alert": "",
+    "last_skip_message": "",
     "logs": ["[System] Ready. Upload an Excel sheet to begin."],
     "progress": {"current": 0, "total": 0, "percent": 0, "eta": "Waiting to start..."},
     "uploaded_filename": None,
@@ -186,6 +242,8 @@ _last_live_emit = [0.0]
 _last_cmd_poll = [0.0]
 _pending_recent_ids = []
 STALL_WATCHDOG_SEC = 120.0
+MAX_CONSECUTIVE_SKIPS = 10
+SKIP_LIMIT_ALERT_MSG = "Auto-stopped after 10 consecutive skips — check for blocking pop-up"
 
 
 def add_log(msg):
@@ -201,6 +259,7 @@ def _load_telemetry_config():
     candidates = [
         os.path.join(BASE_DIR, "telemetry_config.json"),
         os.path.join(BUNDLE_DIR, "telemetry_config.json"),
+        os.path.abspath(os.path.join(BASE_DIR, "..", "ETrust_Admin_Key_Gen", "telemetry_config.json")),
         os.path.expanduser("~/Desktop/ETrust_Admin_Key_Gen/telemetry_config.json"),
     ]
     merged = {
@@ -237,19 +296,25 @@ def _load_telemetry_config():
         merged["relay_secret"] = DEFAULT_RELAY_SECRET
     return merged
 
+DEFAULT_UPDATE_MANIFEST_URL = "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/manifest.json"
+
 def _load_version_info():
-    info = {"version": "1.0.0", "update_manifest_url": ""}
-    if os.path.exists(VERSION_FILE):
-        try:
-            with open(VERSION_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                if data.get("version"):
-                    info["version"] = str(data["version"]).strip()
-                if "update_manifest_url" in data:
-                    info["update_manifest_url"] = str(data.get("update_manifest_url") or "").strip()
-        except Exception:
-            pass
+    info = {"version": "1.0.0", "update_manifest_url": DEFAULT_UPDATE_MANIFEST_URL}
+    for cand in (os.path.join(BUNDLE_DIR, "version.json"), VERSION_FILE):
+        if cand and os.path.exists(cand):
+            try:
+                with open(cand, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    if data.get("version"):
+                        info["version"] = str(data["version"]).strip()
+                    mu = str(data.get("update_manifest_url") or "").strip()
+                    if mu:
+                        info["update_manifest_url"] = mu
+            except Exception:
+                pass
+    if not info.get("update_manifest_url"):
+        info["update_manifest_url"] = DEFAULT_UPDATE_MANIFEST_URL
     return info
 
 def _parse_semver(ver_str):
@@ -519,27 +584,168 @@ def _launch_browser_with_fallback(p, headless=False, slow_mo=50, args=None):
         args=launch_args,
     )
 
-def check_for_update():
-    info = _load_version_info()
-    cur_ver = info["version"]
-    manifest_url = info["update_manifest_url"]
-    if not manifest_url:
-        return {
-            "ok": True,
-            "configured": False,
-            "current_version": cur_ver,
-            "latest_version": cur_ver,
-            "update_available": False,
-            "download_url": "",
-            "notes": "",
-            "message": f"Running v{cur_ver} (Latest). Add update_manifest_url in version.json to enable GitHub auto-updates.",
-        }
+def _build_ssl_context():
+    """Create a verified SSL context preferring certifi CA bundle (macOS/Windows frozen builds) with system CA fallbacks."""
+    ca_candidates = []
     try:
-        req = urllib.request.Request(manifest_url, headers={"User-Agent": "ETrust-S2-Updater/1.0"}, method="GET")
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
-            manifest = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        import certifi  # type: ignore
+        c_path = certifi.where()
+        if c_path:
+            ca_candidates.append(c_path)
+    except Exception:
+        pass
+    for rel in (os.path.join("certifi", "cacert.pem"), "cacert.pem"):
+        p = os.path.join(BUNDLE_DIR, rel)
+        if p not in ca_candidates:
+            ca_candidates.append(p)
+    for sys_ca in (
+        "/etc/ssl/cert.pem",
+        "/private/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/usr/local/etc/openssl/cert.pem",
+        "/opt/homebrew/etc/openssl@3/cert.pem",
+    ):
+        if sys_ca not in ca_candidates:
+            ca_candidates.append(sys_ca)
+    for cafile in ca_candidates:
+        try:
+            if cafile and os.path.isfile(cafile) and os.path.getsize(cafile) > 0:
+                return ssl.create_default_context(cafile=cafile)
+        except Exception:
+            continue
+    try:
+        return ssl.create_default_context()
+    except Exception:
+        return None
+
+
+def _classify_update_error(exc, action="Update check"):
+    """Return (error_code, human_readable_message) for remote updater exceptions."""
+    if isinstance(exc, urllib.error.HTTPError):
+        code = getattr(exc, "code", 0) or 0
+        reason = str(getattr(exc, "reason", "") or "").strip()
+        hdrs = getattr(exc, "headers", None)
+        rl_rem = ""
+        try:
+            if hdrs is not None:
+                rl_rem = str(hdrs.get("X-RateLimit-Remaining", "") or "").strip()
+        except Exception:
+            pass
+        body_snip = ""
+        try:
+            body_snip = exc.read(300).decode("utf-8", errors="ignore").lower()
+        except Exception:
+            pass
+        if code in (403, 429) and (rl_rem == "0" or "rate limit" in body_snip or code == 429):
+            return "rate_limit", f"GitHub API rate limit reached (HTTP {code}) — please wait a few minutes and try again."
+        if code == 404:
+            return "http_404", f"Remote update file not found on GitHub (HTTP 404)."
+        if 500 <= code <= 599:
+            return "http_5xx", f"GitHub server temporarily unavailable (HTTP {code}) — please try again shortly."
+        return f"http_{code}", f"GitHub returned HTTP {code}" + (f" ({reason})" if reason else "") + "."
+
+    if isinstance(exc, (ssl.SSLCertVerificationError, ssl.SSLError)):
+        detail = str(exc).strip()[:160]
+        return "ssl_error", f"SSL certificate verification failed contacting GitHub ({detail}). Check system clock, VPN, or firewall."
+
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return "timeout", "GitHub request timed out — check your internet connection and try again."
+
+    if isinstance(exc, socket.gaierror):
+        return "dns_error", "No internet connection or DNS error — unable to reach GitHub."
+
+    if isinstance(exc, urllib.error.URLError):
+        inner = getattr(exc, "reason", None)
+        if isinstance(inner, (ssl.SSLCertVerificationError, ssl.SSLError)):
+            detail = str(inner).strip()[:160]
+            return "ssl_error", f"SSL certificate verification failed contacting GitHub ({detail}). Check system clock, VPN, or firewall."
+        if isinstance(inner, (socket.timeout, TimeoutError)) or "timed out" in str(inner).lower():
+            return "timeout", "GitHub request timed out — check your internet connection and try again."
+        if isinstance(inner, socket.gaierror):
+            return "dns_error", "No internet connection or DNS error — unable to reach GitHub."
+        r_str = str(inner or exc).strip()
+        r_low = r_str.lower()
+        if "unknown url type: https" in r_low:
+            return "ssl_unavailable", "HTTPS/SSL runtime is unavailable in this app bundle — please install the latest release package."
+        if "certificate verify failed" in r_low or "ssl" in r_low:
+            return "ssl_error", f"SSL error contacting GitHub ({r_str[:160]}). Check system clock, VPN, or firewall."
+        if "nodename nor servname" in r_low or "getaddrinfo failed" in r_low or "temporary failure in name resolution" in r_low:
+            return "dns_error", "No internet connection or DNS error — unable to reach GitHub."
+        return "network_error", f"Cannot reach GitHub update server ({r_str[:160]}). Check your internet connection."
+
+    if isinstance(exc, (json.JSONDecodeError, ValueError)):
+        return "parse_error", "Received invalid update manifest JSON from GitHub."
+
+    msg = str(exc).strip()[:200] or type(exc).__name__
+    return "unknown_error", f"{action} failed: {msg}"
+
+
+def check_for_update():
+    cur_ver = "1.0.0"
+    try:
+        info = _load_version_info()
+        cur_ver = str(info.get("version") or "1.0.0").strip()
+        manifest_url = str(info.get("update_manifest_url") or DEFAULT_UPDATE_MANIFEST_URL).strip()
+        if not manifest_url:
+            return {
+                "ok": True,
+                "configured": False,
+                "current_version": cur_ver,
+                "latest_version": cur_ver,
+                "update_available": False,
+                "download_url": "",
+                "notes": "",
+                "message": f"Running v{cur_ver} (Latest). Add update_manifest_url in version.json to enable GitHub auto-updates.",
+            }
+        # Append cache-buster so GitHub raw CDN never serves a stale manifest right after release
+        parts = urllib.parse.urlsplit(manifest_url)
+        q_pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+        q_pairs = [(k, v) for (k, v) in q_pairs if k != "_cb"]
+        q_pairs.append(("_cb", str(int(time.time()))))
+        fetch_url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(q_pairs), parts.fragment))
+
+        req = urllib.request.Request(
+            fetch_url,
+            headers={
+                "User-Agent": f"ETrust-S2-Updater/{cur_ver}",
+                "Accept": "application/json, text/plain, */*",
+                "Cache-Control": "no-cache",
+                "Pragma": "no-cache",
+            },
+            method="GET",
+        )
+        ssl_ctx = _build_ssl_context()
+        open_kw = {"timeout": 12.0}
+        if ssl_ctx is not None:
+            open_kw["context"] = ssl_ctx
+        with urllib.request.urlopen(req, **open_kw) as resp:
+            status = getattr(resp, "status", 200) or 200
+            raw_body = resp.read().decode("utf-8", errors="replace").strip()
+        if status >= 400:
+            return {
+                "ok": False,
+                "configured": True,
+                "current_version": cur_ver,
+                "error_code": f"http_{status}",
+                "error": f"GitHub returned HTTP {status} when fetching update manifest.",
+            }
+        if not raw_body:
+            return {
+                "ok": False,
+                "configured": True,
+                "current_version": cur_ver,
+                "error_code": "empty_manifest",
+                "error": "Remote update manifest was empty.",
+            }
+        manifest = json.loads(raw_body)
         if not isinstance(manifest, dict):
-            return {"ok": False, "error": "Invalid update manifest format."}
+            return {
+                "ok": False,
+                "configured": True,
+                "current_version": cur_ver,
+                "error_code": "parse_error",
+                "error": "Invalid update manifest format (expected JSON object).",
+            }
         s2_obj = manifest.get("s2") if isinstance(manifest.get("s2"), dict) else {}
         latest = str(s2_obj.get("version") or manifest.get("s2_version") or manifest.get("version") or manifest.get("tag_name") or cur_ver).strip().lstrip("vV")
         rel_url = str(manifest.get("release_url") or "https://github.com/AriefCarlos/etrust-suite-releases/releases/latest").strip()
@@ -571,11 +777,13 @@ def check_for_update():
             "message": f"Update v{latest} available!" if avail else f"You are up to date (v{cur_ver}).",
         }
     except Exception as e:
+        err_code, err_msg = _classify_update_error(e, action="Update check")
         return {
             "ok": False,
             "configured": True,
             "current_version": cur_ver,
-            "error": f"Update check failed: {e}",
+            "error_code": err_code,
+            "error": err_msg,
         }
 
 _active_http_server = [None]
@@ -590,104 +798,112 @@ def _apply_frozen_binary_update(dl_url, target_ver, info):
         return {"ok": True, "version": target_ver or info["version"], "message": f"Opened download page for v{target_ver}."}
     try:
         req = urllib.request.Request(dl_url, headers={"User-Agent": "ETrust-S2-Updater/1.0"}, method="GET")
-        with urllib.request.urlopen(req, timeout=60.0) as resp:
+        ssl_ctx = _build_ssl_context()
+        open_kw = {"timeout": 60.0}
+        if ssl_ctx is not None:
+            open_kw["context"] = ssl_ctx
+        with urllib.request.urlopen(req, **open_kw) as resp:
             zip_bytes = resp.read()
     except Exception as e:
+        _, err_msg = _classify_update_error(e, action="Update download")
         rel_fallback = "https://github.com/AriefCarlos/etrust-suite-releases/releases/latest"
         try:
             webbrowser.open(rel_fallback)
         except Exception:
             pass
-        return {"ok": False, "error": f"Could not download compiled update package ({e}). Opened Releases page instead."}
+        return {"ok": False, "error": f"{err_msg} Opened GitHub Releases page instead."}
 
-    tmp_dir = tempfile.mkdtemp(prefix="etrust_s2_upd_")
-    zip_path = os.path.join(tmp_dir, "update.zip")
-    with open(zip_path, "wb") as f:
-        f.write(zip_bytes)
+    try:
+        tmp_dir = tempfile.mkdtemp(prefix="etrust_s2_upd_")
+        zip_path = os.path.join(tmp_dir, "update.zip")
+        with open(zip_path, "wb") as f:
+            f.write(zip_bytes)
 
-    if sys.platform.startswith("win"):
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            exe_member = next((n for n in zf.namelist() if n.lower().endswith("etrust_s2_enricher.exe")), None)
-            if not exe_member:
-                return {"ok": False, "error": "Downloaded zip did not contain ETrust_S2_Enricher.exe."}
-            new_exe = os.path.join(tmp_dir, "ETrust_S2_Enricher.exe")
-            with zf.open(exe_member) as src, open(new_exe, "wb") as dst:
-                shutil.copyfileobj(src, dst)
-        cur_exe = os.path.abspath(sys.executable)
-        bat_path = os.path.join(tmp_dir, "apply_s2_update.bat")
-        with open(bat_path, "w", encoding="utf-8") as bf:
-            bf.write(
-                "@echo off\r\n"
-                "timeout /t 2 /nobreak >nul\r\n"
-                f'move /Y "{new_exe}" "{cur_exe}" >nul\r\n'
-                f'start "" "{cur_exe}"\r\n'
-                'del "%~f0"\r\n'
+        if sys.platform.startswith("win"):
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                exe_member = next((n for n in zf.namelist() if n.lower().endswith("etrust_s2_enricher.exe")), None)
+                if not exe_member:
+                    return {"ok": False, "error": "Downloaded zip did not contain ETrust_S2_Enricher.exe."}
+                new_exe = os.path.join(tmp_dir, "ETrust_S2_Enricher.exe")
+                with zf.open(exe_member) as src, open(new_exe, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+            cur_exe = os.path.abspath(sys.executable)
+            bat_path = os.path.join(tmp_dir, "apply_s2_update.bat")
+            with open(bat_path, "w", encoding="utf-8") as bf:
+                bf.write(
+                    "@echo off\r\n"
+                    "timeout /t 2 /nobreak >nul\r\n"
+                    f'move /Y "{new_exe}" "{cur_exe}" >nul\r\n'
+                    f'start "" "{cur_exe}"\r\n'
+                    'del "%~f0"\r\n'
+                )
+            if target_ver:
+                info["version"] = target_ver
+                with open(VERSION_FILE, "w", encoding="utf-8") as vf:
+                    json.dump(info, vf, indent=2)
+            def _win_restart():
+                time.sleep(0.8)
+                try:
+                    if _active_http_server[0] is not None:
+                        _active_http_server[0].server_close()
+                except Exception:
+                    pass
+                subprocess.Popen(["cmd", "/c", bat_path], creationflags=0x08000000)
+                os._exit(0)
+            threading.Thread(target=_win_restart, daemon=True).start()
+            return {"ok": True, "version": target_ver or info["version"], "message": f"Updating ETrust_S2_Enricher.exe to v{target_ver}..."}
+
+        ext_dir = os.path.join(tmp_dir, "extracted")
+        os.makedirs(ext_dir, exist_ok=True)
+        subprocess.run(["ditto", "-x", "-k", zip_path, ext_dir], check=True)
+        new_app = ""
+        for root_d, dirs, _ in os.walk(ext_dir):
+            for d in dirs:
+                if d == "ETrust_S2_Enricher.app":
+                    new_app = os.path.join(root_d, d)
+                    break
+            if new_app:
+                break
+        if not new_app:
+            return {"ok": False, "error": "Downloaded Mac zip did not contain ETrust_S2_Enricher.app."}
+        cur_app = os.path.abspath(sys.executable)
+        while cur_app != "/" and not cur_app.endswith(".app"):
+            cur_app = os.path.dirname(cur_app)
+        if not cur_app.endswith(".app"):
+            return {"ok": False, "error": "Could not locate active .app bundle path."}
+        # If launched from read-only macOS AppTranslocation, install updated .app cleanly into Desktop
+        target_app = cur_app
+        if "/AppTranslocation/" in cur_app or not os.access(os.path.dirname(cur_app), os.W_OK):
+            target_app = os.path.expanduser("~/Desktop/ETrust_S2_Enricher.app")
+        sh_path = os.path.join(tmp_dir, "apply_s2_update.sh")
+        with open(sh_path, "w", encoding="utf-8") as sf:
+            sf.write(
+                "#!/bin/bash\n"
+                "sleep 1.5\n"
+                f'rm -rf "{target_app}"\n'
+                f'mv "{new_app}" "{target_app}"\n'
+                f'xattr -cr "{target_app}" 2>/dev/null || true\n'
+                f'open "{target_app}"\n'
+                f'rm -rf "{tmp_dir}"\n'
             )
+        os.chmod(sh_path, 0o755)
         if target_ver:
             info["version"] = target_ver
             with open(VERSION_FILE, "w", encoding="utf-8") as vf:
                 json.dump(info, vf, indent=2)
-        def _win_restart():
+        def _mac_restart():
             time.sleep(0.8)
             try:
                 if _active_http_server[0] is not None:
                     _active_http_server[0].server_close()
             except Exception:
                 pass
-            subprocess.Popen(["cmd", "/c", bat_path], creationflags=0x08000000)
+            subprocess.Popen(["/bin/bash", sh_path], start_new_session=True)
             os._exit(0)
-        threading.Thread(target=_win_restart, daemon=True).start()
-        return {"ok": True, "version": target_ver or info["version"], "message": f"Updating ETrust_S2_Enricher.exe to v{target_ver}..."}
-
-    ext_dir = os.path.join(tmp_dir, "extracted")
-    os.makedirs(ext_dir, exist_ok=True)
-    subprocess.run(["ditto", "-x", "-k", zip_path, ext_dir], check=True)
-    new_app = ""
-    for root_d, dirs, _ in os.walk(ext_dir):
-        for d in dirs:
-            if d == "ETrust_S2_Enricher.app":
-                new_app = os.path.join(root_d, d)
-                break
-        if new_app:
-            break
-    if not new_app:
-        return {"ok": False, "error": "Downloaded Mac zip did not contain ETrust_S2_Enricher.app."}
-    cur_app = os.path.abspath(sys.executable)
-    while cur_app != "/" and not cur_app.endswith(".app"):
-        cur_app = os.path.dirname(cur_app)
-    if not cur_app.endswith(".app"):
-        return {"ok": False, "error": "Could not locate active .app bundle path."}
-    # If launched from read-only macOS AppTranslocation, install updated .app cleanly into Desktop
-    target_app = cur_app
-    if "/AppTranslocation/" in cur_app or not os.access(os.path.dirname(cur_app), os.W_OK):
-        target_app = os.path.expanduser("~/Desktop/ETrust_S2_Enricher.app")
-    sh_path = os.path.join(tmp_dir, "apply_s2_update.sh")
-    with open(sh_path, "w", encoding="utf-8") as sf:
-        sf.write(
-            "#!/bin/bash\n"
-            "sleep 1.5\n"
-            f'rm -rf "{target_app}"\n'
-            f'mv "{new_app}" "{target_app}"\n'
-            f'xattr -cr "{target_app}" 2>/dev/null || true\n'
-            f'open "{target_app}"\n'
-            f'rm -rf "{tmp_dir}"\n'
-        )
-    os.chmod(sh_path, 0o755)
-    if target_ver:
-        info["version"] = target_ver
-        with open(VERSION_FILE, "w", encoding="utf-8") as vf:
-            json.dump(info, vf, indent=2)
-    def _mac_restart():
-        time.sleep(0.8)
-        try:
-            if _active_http_server[0] is not None:
-                _active_http_server[0].server_close()
-        except Exception:
-            pass
-        subprocess.Popen(["/bin/bash", sh_path], start_new_session=True)
-        os._exit(0)
-    threading.Thread(target=_mac_restart, daemon=True).start()
-    return {"ok": True, "version": target_ver or info["version"], "message": f"Updating ETrust_S2_Enricher.app to v{target_ver}..."}
+        threading.Thread(target=_mac_restart, daemon=True).start()
+        return {"ok": True, "version": target_ver or info["version"], "message": f"Updating ETrust_S2_Enricher.app to v{target_ver}..."}
+    except Exception as e:
+        return {"ok": False, "error": f"Failed to install downloaded update package: {e}"}
 
 def apply_engine_update(download_url="", new_version=""):
     with state_lock:
@@ -710,7 +926,11 @@ def apply_engine_update(download_url="", new_version=""):
         return _apply_frozen_binary_update(dl_url, target_ver, info)
     try:
         req = urllib.request.Request(dl_url, headers={"User-Agent": "ETrust-S2-Updater/1.0"}, method="GET")
-        with urllib.request.urlopen(req, timeout=15.0) as resp:
+        ssl_ctx = _build_ssl_context()
+        open_kw = {"timeout": 15.0}
+        if ssl_ctx is not None:
+            open_kw["context"] = ssl_ctx
+        with urllib.request.urlopen(req, **open_kw) as resp:
             raw_bytes = resp.read()
         new_src = raw_bytes.decode("utf-8")
         if len(new_src) < 1000 or 'APP_CODE = "S2"' not in new_src:
@@ -745,11 +965,20 @@ def apply_engine_update(download_url="", new_version=""):
     except SyntaxError as se:
         return {"ok": False, "error": f"Update rejected (syntax check failed): {se}"}
     except Exception as e:
-        return {"ok": False, "error": f"Failed to apply update: {e}"}
+        _, err_msg = _classify_update_error(e, action="Update install")
+        return {"ok": False, "error": err_msg}
 
 _telemetry_err_ts = {}
 _client_dup_notified = {}
-_http_opener = urllib.request.build_opener(urllib.request.HTTPRedirectHandler())
+_ssl_ctx_default = _build_ssl_context()
+_http_opener = (
+    urllib.request.build_opener(
+        urllib.request.HTTPRedirectHandler(),
+        urllib.request.HTTPSHandler(context=_ssl_ctx_default),
+    )
+    if _ssl_ctx_default is not None
+    else urllib.request.build_opener(urllib.request.HTTPRedirectHandler())
+)
 
 def _log_telemetry_error(label, err):
     now = time.time()
@@ -1024,13 +1253,14 @@ def _format_telegram_html(payload):
         "stopped": "🛑 <b>Stopped</b>",
         "completed": "✅ <b>Batch Completed &amp; Excel Saved</b>",
         "stalled": "⏱️ <b>Stalled (&gt;2 min) — Auto-Stopped</b>",
-        "skip_limit": "🔔 <b>Stopped (30 Consecutive Skips)</b>",
+        "skip_limit": "🔔 <b>Auto-Stopped (10 Consecutive Skips)</b>",
         "error": "🚨 <b>Error / Bug Alert</b>",
     }
     header = badge_map.get(ev, f"ℹ️ <b>{_html.escape(ev.title())}</b>")
     name = payload.get("teammate_name") or "Unregistered"
+    _ltag = ""
     lines = [
-        f"{header} — <b>E-Trust {_html.escape(payload.get('app', 'S2'))}</b>",
+        f"{_ltag}{header} — <b>E-Trust {_html.escape(payload.get('app', 'S2'))}</b>",
         f"👤 <b>Teammate:</b> {_html.escape(name)} (<code>{_html.escape(payload.get('device_id', ''))}</code>)",
     ]
     if payload.get("app_version"):
@@ -1256,6 +1486,37 @@ def _make_record_key(cid, nric=""):
     ic = _normalize_malaysian_ic(nric)
     return f"NRIC:{ic}" if ic else ""
 
+_NON_ENRICHED_MARKERS = {
+    "NEW_CUSTOMER",
+    "SKIPPED",
+    "SKIP",
+    "NOT_FOUND",
+    "NOT FOUND",
+    "N/A",
+    "NA",
+    "NONE",
+    "NULL",
+    "-",
+}
+
+def _is_real_enriched_phone(val):
+    """Return True ONLY when val holds an actual enriched phone number (never blank/NEW_CUSTOMER/SKIPPED)."""
+    s = _clean_cell_str(val)
+    if not s:
+        return False
+    if s.startswith("'"):
+        s = s[1:].strip()
+    if not s or s.upper() in _NON_ENRICHED_MARKERS:
+        return False
+    if re.search(r"[A-Za-z]", s):
+        return False
+    digits = re.sub(r"\D+", "", s)
+    return len(digits) >= 7
+
+def _has_enriched_phone(t1, t2):
+    """Strict classification: only rows with real enriched phone numbers are Enriched; skipped/blank stay Not Enriched."""
+    return _is_real_enriched_phone(t1) or _is_real_enriched_phone(t2)
+
 def _seed_enrichment_ledger_from_existing_s2():
     """On first run only, seed enrichment_state.json strictly read-only from existing S2 Excel files."""
     records = {}
@@ -1274,12 +1535,16 @@ def _seed_enrichment_ledger_from_existing_s2():
                 for row in df_old.itertuples(index=False):
                     t1 = _clean_cell_str(row[5])
                     t2 = _clean_cell_str(row[6])
-                    if not t1 and not t2:
+                    if not _has_enriched_phone(t1, t2):
                         continue
                     cid = _clean_cell_str(row[0])
                     nric = _normalize_malaysian_ic(row[3])
                     rk = _make_record_key(cid, nric)
                     if not rk:
+                        continue
+                    t1_n = _normalize_malaysian_phone(t1) if _is_real_enriched_phone(t1) else ""
+                    t2_n = _normalize_malaysian_phone(t2) if _is_real_enriched_phone(t2) else ""
+                    if not _has_enriched_phone(t1_n, t2_n):
                         continue
                     records[rk] = {
                         "status": "ENRICHED",
@@ -1288,8 +1553,8 @@ def _seed_enrichment_ledger_from_existing_s2():
                         "customer_name": _clean_cell_str(row[2]),
                         "nric": nric,
                         "product": _clean_cell_str(row[4]),
-                        "tel1": _normalize_malaysian_phone(t1),
-                        "tel2": _normalize_malaysian_phone(t2),
+                        "tel1": t1_n,
+                        "tel2": t2_n,
                         "date": _clean_cell_str(row[7]) if len(row) > 7 else "",
                         "batch": _clean_cell_str(row[8]) if len(row) > 8 else "",
                         "source_file": fn,
@@ -1306,7 +1571,9 @@ def _refresh_enriched_keys_cache(ledger):
     if isinstance(recs, dict):
         _enriched_keys_cache[0] = {
             k for k, v in recs.items()
-            if isinstance(v, dict) and v.get("status") == "ENRICHED"
+            if isinstance(v, dict)
+            and v.get("status") == "ENRICHED"
+            and _has_enriched_phone(v.get("tel1", ""), v.get("tel2", ""))
         }
     else:
         _enriched_keys_cache[0] = set()
@@ -1356,7 +1623,11 @@ def _get_enriched_keys_fast():
 def mark_row_enriched(cid, order_no, cust_name, nric, product, tel1, tel2, source_file="", row_date="", row_batch=""):
     rk = _make_record_key(cid, nric)
     if not rk:
-        return
+        return False
+    t1_norm = _normalize_malaysian_phone(tel1) if _is_real_enriched_phone(tel1) else ""
+    t2_norm = _normalize_malaysian_phone(tel2) if _is_real_enriched_phone(tel2) else ""
+    if not _has_enriched_phone(t1_norm, t2_norm):
+        return False
     inf_d, inf_b = _infer_date_batch_from_filename(source_file)
     with ledger_lock:
         ledger = load_enrichment_ledger()
@@ -1367,8 +1638,8 @@ def mark_row_enriched(cid, order_no, cust_name, nric, product, tel1, tel2, sourc
             "customer_name": _clean_cell_str(cust_name),
             "nric": _normalize_malaysian_ic(nric),
             "product": _clean_cell_str(product),
-            "tel1": _normalize_malaysian_phone(tel1),
-            "tel2": _normalize_malaysian_phone(tel2),
+            "tel1": t1_norm,
+            "tel2": t2_norm,
             "date": _clean_cell_str(row_date) or inf_d or datetime.now().strftime("%Y-%m-%d"),
             "batch": _clean_cell_str(row_batch) or inf_b,
             "source_file": str(source_file or ""),
@@ -1376,6 +1647,7 @@ def mark_row_enriched(cid, order_no, cust_name, nric, product, tel1, tel2, sourc
         }
         _enriched_keys_cache[0].add(rk)
         save_enrichment_ledger(ledger)
+    return True
 
 def _resolve_first_name(fallback="Agent"):
     try:
@@ -1533,9 +1805,11 @@ def _extract_enriched_rows_df(df):
     def_ext = _resolve_first_name()
     kept = []
     for row in df_norm.itertuples(index=False):
-        t1 = _normalize_malaysian_phone(_clean_cell_str(row[5]))
-        t2 = _normalize_malaysian_phone(_clean_cell_str(row[6]))
-        if not t1 and not t2:
+        raw_t1 = _clean_cell_str(row[5])
+        raw_t2 = _clean_cell_str(row[6])
+        t1 = _normalize_malaysian_phone(raw_t1) if _is_real_enriched_phone(raw_t1) else ""
+        t2 = _normalize_malaysian_phone(raw_t2) if _is_real_enriched_phone(raw_t2) else ""
+        if not _has_enriched_phone(t1, t2):
             continue
         kept.append([
             _clean_cell_str(row[0]),
@@ -1588,10 +1862,11 @@ def _push_s2_batch_to_master_sheet(en_df, final_name, source_filenames=None):
             elif c_i == 3 and v:
                 v = _normalize_malaysian_ic(v)
             elif c_i in (5, 6) and v:
-                v = _normalize_malaysian_phone(v)
-                if v.upper() == "NEW_CUSTOMER":
-                    v = ""
+                v = _normalize_malaysian_phone(v) if _is_real_enriched_phone(v) else ""
             vals.append(v)
+        # Never push skipped / blank-phone rows to EXTRACTED CD MASTER
+        if not _has_enriched_phone(vals[5], vals[6]):
+            continue
         rows_payload.append(vals)
     if not rows_payload:
         return
@@ -1627,11 +1902,29 @@ def _push_s2_batch_to_master_sheet(en_df, final_name, source_filenames=None):
                 "device_id": DEVICE_ID,
                 "rows": rows_payload,
             }
-            res = _post_json_safe(f"{s3_base}/api/master/ingest_batch", payload, timeout=60.0, log_errors=False)
-            if not (isinstance(res, dict) and res.get("ok")):
-                cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
-                if cloud_url.startswith(("http://", "https://")):
-                    res = _post_json_safe(cloud_url, payload, timeout=60.0, log_errors=True, label="MasterSheetS2Sync", retries=1)
+            backoff_delays = [2.0, 4.0, 8.0, 14.0, 22.0]
+            cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
+            res = None
+            for attempt in range(len(backoff_delays) + 1):
+                res = _post_json_safe(f"{s3_base}/api/master/ingest_batch", payload, timeout=65.0, log_errors=False)
+                if not (isinstance(res, dict) and res.get("ok")):
+                    is_s3_busy = isinstance(res, dict) and (res.get("retryable") or "relay_busy" in str(res.get("error") or "").lower())
+                    if (not is_s3_busy) and cloud_url.startswith(("http://", "https://")):
+                        res = _post_json_safe(cloud_url, payload, timeout=65.0, log_errors=(attempt == len(backoff_delays)), label="MasterSheetS2Sync", retries=0)
+                if isinstance(res, dict) and res.get("ok"):
+                    break
+                err_str = str((res or {}).get("error") or "").lower()
+                should_retry = (
+                    res is None
+                    or (isinstance(res, dict) and res.get("retryable"))
+                    or any(tok in err_str for tok in ("relay_busy", "lock", "timeout", "timed out", "temporarily", "429", "502", "503", "504", "connection"))
+                )
+                if should_retry and attempt < len(backoff_delays):
+                    wait_s = backoff_delays[attempt] + random.uniform(0.1, 0.9)
+                    add_log(f"⏳ Master Sheet lock busy — retrying S2 sync ({batch_label}) in {wait_s:.1f}s (attempt {attempt + 1}/{len(backoff_delays)})...")
+                    time.sleep(wait_s)
+                else:
+                    break
             if isinstance(res, dict) and res.get("ok"):
                 upd_cnt = res.get("sheet_rows_updated", res.get("replaced_in_sheet", 0))
                 add_log(
@@ -1641,6 +1934,8 @@ def _push_s2_batch_to_master_sheet(en_df, final_name, source_filenames=None):
                 )
             elif isinstance(res, dict) and res.get("error"):
                 add_log(f"⚠️ Master Sheet S2 sync note: {str(res.get('error'))[:160]}")
+            else:
+                add_log(f"⚠️ Master Sheet S2 sync note: could not reach Cloud Relay after {len(backoff_delays) + 1} attempts (Excel saved safely on disk).")
         except Exception as e:
             add_log(f"⚠️ Master Sheet S2 sync skipped: {e}")
     threading.Thread(target=_w, daemon=True).start()
@@ -1785,7 +2080,7 @@ def _parse_s1_excel_fast(filepath):
                     "product": prod,
                     "date": r_date,
                     "batch": r_batch,
-                    "has_phone": bool(t1 or t2),
+                    "has_phone": _has_enriched_phone(t1, t2),
                 })
         finally:
             wb.close()
@@ -1819,7 +2114,7 @@ def _parse_s1_excel_fast(filepath):
                 "product": prod,
                 "date": r_date,
                 "batch": r_batch,
-                "has_phone": bool(t1 or t2),
+                "has_phone": _has_enriched_phone(t1, t2),
             })
     except Exception:
         rows_out = []
@@ -1964,12 +2259,16 @@ def build_combined_unenriched_df(selected_paths=None):
 def _count_excel_rows_readonly(filepath):
     df_tmp = pd.read_excel(filepath, dtype=str).fillna("")
     df_tmp = ensure_seven_columns(df_tmp, source_filename=os.path.basename(filepath))
+    enriched_keys = _get_enriched_keys_fast()
     total_rows = len(df_tmp)
     pending_rows = 0
     for _, row in df_tmp.iterrows():
         t1 = str(row.iloc[5]).strip()
         t2 = str(row.iloc[6]).strip()
-        if (t1 and t1.lower() != "nan") or (t2 and t2.lower() != "nan"):
+        if _has_enriched_phone(t1, t2):
+            continue
+        cid_k = _make_record_key(row.iloc[0], row.iloc[3])
+        if cid_k and cid_k in enriched_keys:
             continue
         nric_val = str(row.iloc[3]).strip()
         if nric_val and nric_val.lower() != "nan":
@@ -2471,8 +2770,53 @@ def _is_el_displayed_js():
     };
     """
 
+def _iter_all_frames_recursive(page):
+    """Recursively collect top document frame + every nested child iframe (depth-first) across all open pages."""
+    if page is None:
+        return []
+    frames_out = []
+    seen = set()
+
+    def _walk(fr):
+        if fr is None or id(fr) in seen:
+            return
+        try:
+            if fr.is_detached():
+                return
+        except Exception:
+            pass
+        seen.add(id(fr))
+        frames_out.append(fr)
+        try:
+            for ch in list(fr.child_frames):
+                _walk(ch)
+        except Exception:
+            pass
+
+    pages_to_scan = [page]
+    try:
+        ctx = getattr(page, "context", None)
+        if ctx is not None:
+            for pg in list(ctx.pages):
+                if pg is not page:
+                    pages_to_scan.append(pg)
+    except Exception:
+        pass
+
+    for pg in pages_to_scan:
+        try:
+            _walk(pg.main_frame)
+        except Exception:
+            pass
+        try:
+            for f in list(pg.frames):
+                _walk(f)
+        except Exception:
+            pass
+    return frames_out
+
 def has_visible_item(page, label_text, sidebar_only=False):
-    for f in page.frames:
+    for f in _iter_all_frames_recursive(page):
         try:
             found = f.evaluate("""
             ([target, sidebarOnly]) => {
@@ -2497,7 +2841,7 @@ def has_visible_item(page, label_text, sidebar_only=False):
     return False
 
 def single_physical_click(page, label_text, sidebar_only=False):
-    for f in page.frames:
+    for f in _iter_all_frames_recursive(page):
         try:
             marked = f.evaluate("""
             ([target, sidebarOnly]) => {
@@ -2539,56 +2883,472 @@ def single_physical_click(page, label_text, sidebar_only=False):
             pass
     return False
 
-def wait_and_handle_customer_popup(page, timeout_sec=10.0):
-    deadline = time.time() + timeout_sec
-    while time.time() < deadline:
-        for f in page.frames:
-            try:
-                res = f.evaluate("""
-                () => {
-                    document.querySelectorAll('[data-s2-popup-btn]').forEach(e => e.removeAttribute('data-s2-popup-btn'));
-                    """ + _is_el_displayed_js() + """
-                    const bodyTxt = (document.body.innerText || '').toLowerCase();
-                    let mode = null;
-                    if (bodyTxt.includes('government customer')) {
-                        mode = 'GOV_OK';
-                    } else if (bodyTxt.includes('ajax error') || bodyTxt.includes('common.js')) {
-                        mode = 'AJAX_OK';
-                    } else if (bodyTxt.includes('existing customer') || bodyTxt.includes('proceed for key-in')) {
-                        mode = 'EXISTING_OK';
-                    } else if (bodyTxt.includes('new customer') || bodyTxt.includes('create a customer')) {
-                        mode = 'NEW_CANCEL';
-                    }
-                    if (!mode) return null;
+def _clean_screen_text(raw_text, max_len=220):
+    """Normalize captured DOM/modal/dialog text into a crisp single-line diagnostic string."""
+    s = str(raw_text or "").replace("\r", "\n")
+    parts = []
+    seen = set()
+    for ln in s.split("\n"):
+        t = re.sub(r"\s+", " ", ln).strip()
+        if not t:
+            continue
+        tu = t.upper()
+        if tu in ("OK", "CANCEL", "CLOSE", "X", "×", "✕", "✖", "YES", "NO", "CONFIRM"):
+            continue
+        if t.lower() in seen:
+            continue
+        seen.add(t.lower())
+        parts.append(t)
+    joined = " — ".join(parts)
+    joined = re.sub(r"\s+", " ", joined).strip()
+    if len(joined) > max_len:
+        joined = joined[: max_len - 1].rstrip() + "…"
+    return joined
 
-                    const wantBtn = (mode === 'NEW_CANCEL') ? 'CANCEL' : 'OK';
-                    const btns = Array.from(document.querySelectorAll('a, button, span, input[type="button"]'));
-                    for (const b of btns) {
-                        if (!isDisplayed(b)) continue;
-                        const bt = (b.innerText || b.value || '').trim().toUpperCase();
-                        if (bt === wantBtn) {
-                            const target = (b.tagName === 'SPAN' && b.closest('a, button')) ? b.closest('a, button') : b;
-                            target.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-                            target.setAttribute('data-s2-popup-btn', 'true');
-                            return mode;
+def _dismiss_etrust_modal_once(page, allow_new_cancel=True):
+    """
+    Strict Recursive All-Frame 'OK' Modal Sweeper across top document + every nested iframe.
+    Detects ANY visible E-Trust alert/message/dialog overlay (e.g. 'Message' -> 'Goverment Customer',
+    'Government Customer', 'Pre-Order Summary', '18 years old', 'Alert', 'Ajax Error', 'Existing Customer')
+    while strictly preserving legitimate working S2 forms (NRIC Entry, Customer Contact grid,
+    full Customer Detail window, MFA).
+    STRICT SAFETY RULE: Captures clean title + body text BEFORE clicking ONLY a visible 'OK'/'Ok'
+    button inside the pop-up alert modal (or 'Cancel' strictly for 'New Customer'/'Create a Customer'
+    confirm popups). NEVER clicks 'Confirm', 'Close', 'CLOSE | TUTUP', or 'X'.
+    Waits ~0.3s+ until the overlay clears so extraction continues cleanly without incrementing skips.
+    """
+    best_frame = None
+    best_info = None
+
+    for f in _iter_all_frames_recursive(page):
+        try:
+            info = f.evaluate("""
+            (allowNewCancel) => {
+                document.querySelectorAll('[data-s2-active-modal]').forEach(e => e.removeAttribute('data-s2-active-modal'));
+                document.querySelectorAll('[data-s2-popup-btn]').forEach(e => e.removeAttribute('data-s2-popup-btn'));
+                """ + _is_el_displayed_js() + """
+                const getZ = (el) => {
+                    let cur = el, best = 0;
+                    while (cur && cur !== document.body && cur !== document.documentElement) {
+                        const st = window.getComputedStyle(cur);
+                        const zi = parseInt(st.zIndex, 10);
+                        if (!isNaN(zi) && zi > best) best = zi;
+                        cur = cur.parentElement;
+                    }
+                    return best;
+                };
+                const isBackdropOnly = (el) => {
+                    const cls = String(el.className || '').toLowerCase();
+                    const id = String(el.id || '').toLowerCase();
+                    const txt = (el.innerText || '').trim();
+                    return !txt && (cls.includes('backdrop') || cls.includes('overlay') || cls.includes('dim') || id.includes('dim'));
+                };
+                const isWorkingShell = (el) => {
+                    const id = String(el.id || '').toLowerCase();
+                    if (id === 'checkmfapop' || id.includes('mfa')) return true;
+                    const txt = (el.innerText || '');
+                    const low = txt.toLowerCase();
+                    if (low.includes('authenticator') || low.includes('verification code')) return true;
+                    // Exclude legitimate Customer Contact table modal
+                    if (txt.includes('Customer Contact') && txt.includes('Tel (Mobile)') && el.querySelector('table, .aui-grid')) return true;
+                    // Exclude legitimate full Customer Detail / eKey-in form window
+                    const hasDetailBtns = Array.from(el.querySelectorAll('a, button, span')).some(b => {
+                        if (!isDisplayed(b)) return false;
+                        const bt = (b.innerText || '').replace(/\\s+/g, ' ').trim().toUpperCase();
+                        return bt === 'SELECT ANOTHER CONTACT' || bt === 'SELECT EXISTING CONTACT' || (bt.includes('CLOSE') && bt.includes('TUTUP'));
+                    });
+                    if (hasDetailBtns) return true;
+                    // Exclude legitimate NRIC Entry form popup (has editable NRIC/Company No input + Confirm button)
+                    if (txt.includes('NRIC/Company No')) {
+                        const hasConfirm = Array.from(el.querySelectorAll('a, button, span')).some(b => isDisplayed(b) && (b.innerText || '').trim() === 'Confirm');
+                        const hasEditInp = Boolean(el.querySelector('input:not([type="hidden"]):not([disabled]):not([readonly])'));
+                        if (hasConfirm && hasEditInp) return true;
+                    }
+                    return false;
+                };
+                const extractModalText = (box) => {
+                    let title = '';
+                    const titleEl = box.querySelector('header h1, header h2, header h3, .pop_header h1, .pop_header h2, .pop_header, .ui-dialog-title, .modal-title, .pop_tit, .title, .tit, .msg_title, h1, h2, h3');
+                    if (titleEl && isDisplayed(titleEl)) {
+                        title = (titleEl.innerText || titleEl.textContent || '')
+                            .replace(/\\b(close|ok|cancel)\\b/ig, '')
+                            .replace(/[×✕✖]/g, '')
+                            .replace(/\\s+/g, ' ')
+                            .trim();
+                    }
+                    const lines = [];
+                    const rawLines = (box.innerText || '').split(/\\r?\\n/);
+                    for (const rl of rawLines) {
+                        const t = rl.replace(/\\s+/g, ' ').trim();
+                        if (!t) continue;
+                        const tu = t.toUpperCase();
+                        if (['OK', 'CANCEL', 'CLOSE', 'X', '×', '✕', '✖', 'YES', 'NO', 'CONFIRM'].includes(tu)) continue;
+                        if (title && t.toLowerCase() === title.toLowerCase()) continue;
+                        lines.push(t);
+                    }
+                    const body = lines.join(' — ');
+                    if (title && body) return (body.toLowerCase().startsWith(title.toLowerCase())) ? body : (title + ': ' + body);
+                    return title || body || '';
+                };
+                const findSafeModalBtn = (box, modalText) => {
+                    const low = (modalText || '').toLowerCase();
+                    const clickables = Array.from(box.querySelectorAll('a, button, span, input[type="button"], input[type="submit"], p, li'));
+                    let okBtn = null;
+                    let cancelBtn = null;
+
+                    for (const el of clickables) {
+                        if (!isDisplayed(el)) continue;
+                        const r = el.getBoundingClientRect();
+                        if (r.width <= 2 || r.height <= 2 || r.width > 260 || r.height > 90) continue;
+                        const bt = (el.innerText || el.value || el.textContent || '').replace(/\\s+/g, ' ').trim().toUpperCase();
+                        // STRICT SAFETY: ONLY match exact 'OK' (or exact 'CANCEL' for New Customer confirm) — NEVER 'CONFIRM', 'CLOSE', or 'X'
+                        if (bt === 'OK') {
+                            const target = el.closest('a, button, input[type="button"], input[type="submit"]') || el;
+                            const tgtTxt = (target.innerText || target.value || target.textContent || '').replace(/\\s+/g, ' ').trim().toUpperCase();
+                            if (tgtTxt === 'OK' && !okBtn) okBtn = target;
+                        } else if (bt === 'CANCEL') {
+                            const target = el.closest('a, button, input[type="button"], input[type="submit"]') || el;
+                            const tgtTxt = (target.innerText || target.value || target.textContent || '').replace(/\\s+/g, ' ').trim().toUpperCase();
+                            if (tgtTxt === 'CANCEL' && !cancelBtn) cancelBtn = target;
                         }
                     }
+
+                    if (allowNewCancel && cancelBtn && (low.includes('new customer') || low.includes('create a customer'))) {
+                        return { el: cancelBtn, btnLabel: 'Cancel', mode: 'NEW_CANCEL' };
+                    }
+                    if (okBtn) {
+                        let mode = 'MODAL_OK';
+                        if (low.includes('goverment customer') || low.includes('government customer')) mode = 'GOV_OK';
+                        else if (low.includes('18 years old') || low.includes('pre-order')) mode = 'PREORDER_OK';
+                        else if (low.includes('ajax error') || low.includes('common.js')) mode = 'AJAX_OK';
+                        else if (low.includes('existing customer') || low.includes('proceed for key-in')) mode = 'EXISTING_OK';
+                        return { el: okBtn, btnLabel: 'OK', mode: mode };
+                    }
                     return null;
+                };
+
+                const sel = [
+                    '.msg_box', '.alert_pop', '.popup_wrap', '.pop_wrap', '.pop_box', '.layer_pop',
+                    '.ui-dialog', '.modal', '.modal-dialog', '.modal-content', '.blockMsg', '.blockUI',
+                    '.sweet-alert', '.swal2-popup', '.k-window',
+                    '[role="dialog"]', '[role="alertdialog"]',
+                    '[class*="popup" i]', '[class*="modal" i]', '[class*="alert" i]', '[class*="dialog" i]', '[class*="msg" i]',
+                    '[id*="popup" i]', '[id*="modal" i]', '[id*="alert" i]', '[id*="msg" i]'
+                ].join(', ');
+
+                const candSet = new Set(Array.from(document.querySelectorAll(sel)));
+
+                // Anchor-up discovery: start from EVERY visible exact 'OK' button in this frame so even non-standard alert containers are caught!
+                const okKwRe = /(message|alert|notice|warning|error|goverment|government|18\\s*years\\s*old|pre-order|existing\\s*customer|proceed\\s*for\\s*key-in|new\\s*customer|create\\s*a\\s*customer|ajax|common\\.js|invalid|cannot|unable|blacklist|restrict)/i;
+                for (const b of Array.from(document.querySelectorAll('a, button, span, input[type="button"], input[type="submit"]'))) {
+                    if (!isDisplayed(b)) continue;
+                    const bt = (b.innerText || b.value || '').replace(/\\s+/g, ' ').trim().toUpperCase();
+                    if (bt !== 'OK' && bt !== 'CANCEL') continue;
+                    let cur = b.parentElement;
+                    for (let depth = 0; depth < 9 && cur && cur !== document.body && cur !== document.documentElement; depth++, cur = cur.parentElement) {
+                        if (!isDisplayed(cur) || isWorkingShell(cur)) continue;
+                        const r = cur.getBoundingClientRect();
+                        if (r.width < 90 || r.height < 40) continue;
+                        const st = window.getComputedStyle(cur);
+                        const zi = getZ(cur);
+                        const clsId = String((cur.className || '') + ' ' + (cur.id || '')).toLowerCase();
+                        const txt = (cur.innerText || '').trim();
+                        const looksLikeAlertBox = (
+                            st.position === 'fixed' || st.position === 'absolute' || zi >= 5 ||
+                            clsId.includes('pop') || clsId.includes('modal') || clsId.includes('alert') ||
+                            clsId.includes('msg') || clsId.includes('dialog') || clsId.includes('box') ||
+                            cur.getAttribute('role') === 'dialog' || cur.getAttribute('role') === 'alertdialog' ||
+                            (txt.length >= 4 && txt.length <= 450 && okKwRe.test(txt))
+                        );
+                        if (looksLikeAlertBox) {
+                            candSet.add(cur);
+                            if (txt.length >= 4 && txt.length <= 600) break;
+                        }
+                    }
+                }
+
+                const matches = [];
+                for (const box of candSet) {
+                    if (!box || box === document.body || box === document.documentElement) continue;
+                    if (!isDisplayed(box) || isBackdropOnly(box)) continue;
+                    const r = box.getBoundingClientRect();
+                    if (r.width < 90 || r.height < 40) continue;
+                    if (isWorkingShell(box)) continue;
+                    const txt = extractModalText(box);
+                    if (!txt || txt.length < 2 || txt.length > 900) continue;
+                    const act = findSafeModalBtn(box, txt);
+                    if (!act) continue;
+                    // Verify genuine modal/alert container (not a giant unrelated page wrapper)
+                    const st = window.getComputedStyle(box);
+                    const zi = getZ(box);
+                    const clsId = String((box.className || '') + ' ' + (box.id || '')).toLowerCase();
+                    const isKnownModal = (
+                        st.position === 'fixed' || st.position === 'absolute' || zi >= 5 ||
+                        clsId.includes('pop') || clsId.includes('modal') || clsId.includes('alert') ||
+                        clsId.includes('msg') || clsId.includes('dialog') || clsId.includes('block') ||
+                        box.getAttribute('role') === 'dialog' || box.getAttribute('role') === 'alertdialog' ||
+                        okKwRe.test(txt)
+                    );
+                    if (!isKnownModal) continue;
+                    matches.push({
+                        box: box,
+                        act: act,
+                        text: txt,
+                        z: zi,
+                        area: r.width * r.height,
+                    });
+                }
+
+                if (!matches.length) return null;
+                // Prefer highest z-index, then tightest (innermost) alert box
+                matches.sort((a, b) => (b.z - a.z) || (a.area - b.area));
+                const pick = matches[0];
+                pick.box.setAttribute('data-s2-active-modal', '1');
+                pick.act.el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+                pick.act.el.setAttribute('data-s2-popup-btn', 'true');
+                return {
+                    mode: pick.act.mode,
+                    button: pick.act.btnLabel,
+                    text: pick.text,
+                    z: pick.z,
+                    area: pick.area,
+                };
+            }
+            """, allow_new_cancel)
+            if info:
+                if best_info is None or (info.get("z", 0), -info.get("area", 0)) > (best_info.get("z", 0), -best_info.get("area", 0)):
+                    best_frame = f
+                    best_info = info
+        except Exception:
+            pass
+
+    if not best_frame or not best_info:
+        return None
+
+    clean_txt = _clean_screen_text(best_info.get("text") or "")
+    btn_label = best_info.get("button") or "OK"
+    mode = best_info.get("mode") or "MODAL_OK"
+
+    try:
+        btn_loc = best_frame.locator("[data-s2-popup-btn='true']").first
+        if btn_loc.count() > 0:
+            try:
+                btn_loc.click(timeout=2000, force=True)
+            except Exception:
+                best_frame.evaluate("() => { const b = document.querySelector('[data-s2-popup-btn=\"true\"]'); if (b) b.click(); }")
+        else:
+            best_frame.evaluate("() => { const b = document.querySelector('[data-s2-popup-btn=\"true\"]'); if (b) b.click(); }")
+    except Exception:
+        pass
+
+    # Wait ~0.3s+ (up to 1.8s) until the dismissed overlay disappears; retry JS .click() once if still visible
+    t_click = time.time()
+    wait_deadline = t_click + 1.8
+    retried_js = False
+    while time.time() < wait_deadline:
+        time.sleep(0.15)
+        try:
+            still_vis = best_frame.evaluate("""
+            () => {
+                """ + _is_el_displayed_js() + """
+                const m = document.querySelector('[data-s2-active-modal="1"]');
+                return Boolean(m && isDisplayed(m));
+            }
+            """)
+            if not still_vis:
+                if (time.time() - t_click) < 0.30:
+                    time.sleep(0.30 - (time.time() - t_click))
+                break
+            if not retried_js and (time.time() - t_click) >= 0.55:
+                retried_js = True
+                best_frame.evaluate("() => { const b = document.querySelector('[data-s2-popup-btn=\"true\"]'); if (b) b.click(); }")
+        except Exception:
+            break
+
+    return {
+        "dismissed": True,
+        "mode": mode,
+        "button": btn_label,
+        "text": clean_txt,
+    }
+
+def drain_etrust_modals(page, max_modals=5, allow_new_cancel=True, log_dismissals=True):
+    """Dismiss up to max_modals chained/stacked E-Trust alert modals across ALL frames and return dismissal dicts."""
+    dismissed_list = []
+    for _ in range(max_modals):
+        res = _dismiss_etrust_modal_once(page, allow_new_cancel=allow_new_cancel)
+        if not res:
+            break
+        dismissed_list.append(res)
+        if log_dismissals:
+            txt_show = res.get("text") or res.get("mode")
+            add_log(f'Dismissed pop-up [{res.get("button", "OK")}]: "{txt_show}"')
+        if res.get("mode") == "NEW_CANCEL":
+            break
+        time.sleep(0.3)
+    return dismissed_list
+
+def capture_dom_screen_text(page, fallback_reason="Page timeout", recent_texts=None):
+    """
+    Recursive all-frame DOM screen-text diagnostic (top document + every nested iframe, zero screenshots).
+    Captures visible modal title + body (e.g. 'Message: Goverment Customer', 'Pre-Order Summary: ...'),
+    red validation/error banners, or E-Trust status alerts.
+    Falls back to recent row popup/dialog texts, then to a clear technical reason.
+    """
+    candidates = []
+    if page is not None:
+        for f in _iter_all_frames_recursive(page):
+            try:
+                found = f.evaluate("""
+                () => {
+                    """ + _is_el_displayed_js() + """
+                    const out = [];
+                    const pushClean = (prio, raw) => {
+                        const t = String(raw || '').replace(/\\s+/g, ' ').trim();
+                        if (!t || t.length < 3 || t.length > 500) return;
+                        const low = t.toLowerCase();
+                        if (['ok', 'cancel', 'close', 'new', 'confirm', 'search', 'reset'].includes(low)) return;
+                        out.push({ prio, text: t });
+                    };
+                    const extractTitleAndBody = (el) => {
+                        let title = '';
+                        const tEl = el.querySelector('header h1, header h2, header h3, .pop_header h1, .pop_header h2, .pop_header, .ui-dialog-title, .modal-title, .pop_tit, .title, .tit, .msg_title, h1, h2, h3');
+                        if (tEl && isDisplayed(tEl)) {
+                            title = (tEl.innerText || tEl.textContent || '').replace(/\\b(close|ok|cancel)\\b/ig, '').replace(/[×✕✖]/g, '').replace(/\\s+/g, ' ').trim();
+                        }
+                        const bodyLines = [];
+                        for (const rl of (el.innerText || '').split(/\\r?\\n/)) {
+                            const t = rl.replace(/\\s+/g, ' ').trim();
+                            if (!t) continue;
+                            if (['OK', 'CANCEL', 'CLOSE', 'X', '×', '✕', '✖', 'YES', 'NO', 'CONFIRM'].includes(t.toUpperCase())) continue;
+                            if (title && t.toLowerCase() === title.toLowerCase()) continue;
+                            bodyLines.push(t);
+                        }
+                        const body = bodyLines.join(' — ');
+                        if (title && body) return body.toLowerCase().startsWith(title.toLowerCase()) ? body : (title + ': ' + body);
+                        return title || body || '';
+                    };
+
+                    // 1. Any currently visible modal/dialog overlay (excluding working forms)
+                    const modalSel = '.msg_box, .alert_pop, .popup_wrap, .pop_wrap, .pop_box, .layer_pop, .ui-dialog, .modal, .modal-dialog, .modal-content, .blockMsg, .sweet-alert, .swal2-popup, [role="dialog"], [role="alertdialog"]';
+                    for (const el of Array.from(document.querySelectorAll(modalSel))) {
+                        if (!isDisplayed(el)) continue;
+                        const txt = (el.innerText || '').trim();
+                        if (!txt) continue;
+                        if (txt.includes('NRIC/Company No') && txt.includes('Confirm')) continue;
+                        if (txt.includes('Select Another Contact') || txt.includes('Select Existing Contact') || (txt.includes('CLOSE') && txt.includes('TUTUP'))) continue;
+                        if (txt.includes('Customer Contact') && txt.includes('Tel (Mobile)')) continue;
+                        const formatted = extractTitleAndBody(el);
+                        if (formatted) pushClean(100, formatted);
+                    }
+
+                    // 2. Red validation / error / warning / alert / toast banners
+                    const errSel = '.error, .err, .alert, .alert-danger, .alert-warning, .warning, .validation, .validation-summary-errors, .field-validation-error, .toast, .notice, .msg, .message, [role="alert"], [class*="error" i], [class*="warn" i], [class*="alert" i]';
+                    for (const el of Array.from(document.querySelectorAll(errSel))) {
+                        if (!isDisplayed(el)) continue;
+                        const r = el.getBoundingClientRect();
+                        if (r.width < 20 || r.height < 10 || r.height > 260) continue;
+                        const txt = (el.innerText || '').trim();
+                        if (txt && txt.length >= 4 && txt.length <= 280) pushClean(80, txt);
+                    }
+
+                    // 3. Any short visible red-colored text or E-Trust status alert phrase (including 'Goverment')
+                    const kwRe = /(goverment|government|must\\s+18|18\\s+years\\s+old|years\\s+old|pre-order|not\\s+found|no\\s+data|no\\s+record|invalid|cannot|unable|failed|error|expired|blacklist|restrict|block|already\\s+exist|duplicate|new\\s+customer|please\\s+check|warning|notice)/i;
+                    for (const el of Array.from(document.querySelectorAll('div, p, span, td, li, h1, h2, h3, label'))) {
+                        if (!isDisplayed(el)) continue;
+                        if (el.children.length > 3) continue;
+                        const txt = (el.innerText || '').trim();
+                        if (!txt || txt.length < 6 || txt.length > 220) continue;
+                        const st = window.getComputedStyle(el);
+                        const m = String(st.color || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
+                        const isRed = m && Number(m[1]) >= 165 && Number(m[2]) <= 95 && Number(m[3]) <= 95;
+                        if (isRed) {
+                            pushClean(75, txt);
+                        } else if (kwRe.test(txt)) {
+                            pushClean(55, txt);
+                        }
+                    }
+                    return out;
                 }
                 """)
-                if res:
-                    btn = f.locator("[data-s2-popup-btn='true']").first
-                    if btn.count() > 0:
-                        try:
-                            btn.click(timeout=2000, force=True)
-                        except Exception:
-                            f.evaluate("() => { const b = document.querySelector('[data-s2-popup-btn=\"true\"]'); if (b) b.click(); }")
-                        time.sleep(0.5)
-                        return res
+                if isinstance(found, list):
+                    for item in found:
+                        cleaned = _clean_screen_text(item.get("text") or "")
+                        if cleaned:
+                            candidates.append((int(item.get("prio") or 0), cleaned))
             except Exception:
                 pass
-        time.sleep(0.3)
-    return "NONE"
+
+    if candidates:
+        candidates.sort(key=lambda x: (-x[0], len(x[1])))
+        return candidates[0][1]
+
+    if recent_texts:
+        for rt in reversed(recent_texts):
+            cleaned = _clean_screen_text(rt)
+            if cleaned:
+                return cleaned
+
+    return _clean_screen_text(fallback_reason) or "No screen alert detected (page timeout)"
+
+def wait_and_handle_customer_popup(page, timeout_sec=10.0, native_dialog_getter=None):
+    """
+    Wait loop (a) after clicking Confirm while Customer Detail loads after the Coway spinner:
+    Recursively scans top document + every nested iframe on every poll tick, auto-dismissing
+    ANY visible E-Trust alert modal via its 'OK' button (never 'Confirm' or detail 'Close'),
+    draining chained delayed modals (~1-2s), and continuing extraction without skipping.
+    Returns dict: {"status": str, "texts": [str, ...]}.
+    """
+    dismissed_texts = []
+    deadline = time.time() + timeout_sec
+    last_mode = "NONE"
+
+    while time.time() < deadline:
+        if callable(native_dialog_getter):
+            for nd_txt in native_dialog_getter():
+                if nd_txt and nd_txt not in dismissed_texts:
+                    dismissed_texts.append(nd_txt)
+
+        res = _dismiss_etrust_modal_once(page, allow_new_cancel=True)
+        if res:
+            txt_show = res.get("text") or res.get("mode")
+            if txt_show and txt_show not in dismissed_texts:
+                dismissed_texts.append(txt_show)
+            add_log(f'Dismissed pop-up [{res.get("button", "OK")}]: "{txt_show}"')
+            last_mode = res.get("mode") or "MODAL_OK"
+            if last_mode == "NEW_CANCEL":
+                return {"status": "NEW_CANCEL", "texts": dismissed_texts}
+
+            # Drain any chained pop-ups (e.g. Existing Customer -> delayed Goverment Customer / Pre-Order Summary / 18 years old)
+            time.sleep(0.35)
+            chained = drain_etrust_modals(page, max_modals=5, allow_new_cancel=True, log_dismissals=True)
+            for ch in chained:
+                ct = ch.get("text") or ch.get("mode")
+                if ct and ct not in dismissed_texts:
+                    dismissed_texts.append(ct)
+                if ch.get("mode") == "NEW_CANCEL":
+                    return {"status": "NEW_CANCEL", "texts": dismissed_texts}
+            return {"status": last_mode, "texts": dismissed_texts}
+
+        # Fast path: Customer Detail page is already visible — still sweep all frames for delayed 1-2s modals
+        if has_visible_item(page, "Select Another Contact", sidebar_only=False) or has_visible_item(page, "Select Existing Contact", sidebar_only=False):
+            time.sleep(0.35)
+            late = drain_etrust_modals(page, max_modals=4, allow_new_cancel=True, log_dismissals=True)
+            for ch in late:
+                ct = ch.get("text") or ch.get("mode")
+                if ct and ct not in dismissed_texts:
+                    dismissed_texts.append(ct)
+                if ch.get("mode") == "NEW_CANCEL":
+                    return {"status": "NEW_CANCEL", "texts": dismissed_texts}
+            return {"status": "READY", "texts": dismissed_texts}
+
+        time.sleep(0.25)
+
+    if callable(native_dialog_getter):
+        for nd_txt in native_dialog_getter():
+            if nd_txt and nd_txt not in dismissed_texts:
+                dismissed_texts.append(nd_txt)
+    return {"status": last_mode, "texts": dismissed_texts}
 
 def is_nric_entry_popup_open(page):
     for f in page.frames:
@@ -2712,18 +3472,44 @@ def fill_ekeyin_popup(page, nric_str):
             pass
     return False
 
-def click_select_another_contact(page, timeout_sec=12.0):
+def click_select_another_contact(page, timeout_sec=12.0, captured_texts=None):
+    """Wait loop (b1): sweeps ALL frames for delayed OK alert modals on every tick before/while clicking contact selector."""
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
-        if single_physical_click(page, "Select Another Contact", sidebar_only=False):
+        # Clear any delayed blocking modal (e.g. Goverment Customer / Pre-Order Summary / 18 years old) before clicking
+        res = _dismiss_etrust_modal_once(page, allow_new_cancel=False)
+        if res:
+            txt_show = res.get("text") or res.get("mode")
+            if isinstance(captured_texts, list) and txt_show and txt_show not in captured_texts:
+                captured_texts.append(txt_show)
+            add_log(f'Dismissed pop-up [{res.get("button", "OK")}]: "{txt_show}"')
+            time.sleep(0.3)
+            continue
+        if single_physical_click(page, "Select Another Contact", sidebar_only=False) or single_physical_click(page, "Select Existing Contact", sidebar_only=False):
             return True
-        time.sleep(0.4)
+        time.sleep(0.35)
     return False
 
-def extract_phones_from_latest_contact_row(page):
+def extract_phones_from_latest_contact_row(page, captured_texts=None):
+    """Wait loop (b2): sweeps ALL frames for delayed OK alert modals on every tick while waiting/reading phone fields."""
     deadline = time.time() + 10.0
+    retried_contact_click = False
     while time.time() < deadline:
-        for f in page.frames:
+        # Dismiss any delayed 1-2s modal (e.g. 'Message: Goverment Customer') in top document or nested iframe
+        res = _dismiss_etrust_modal_once(page, allow_new_cancel=False)
+        if res:
+            txt_show = res.get("text") or res.get("mode")
+            if isinstance(captured_texts, list) and txt_show and txt_show not in captured_texts:
+                captured_texts.append(txt_show)
+            add_log(f'Dismissed pop-up [{res.get("button", "OK")}]: "{txt_show}"')
+            time.sleep(0.3)
+            # If the delayed modal intercepted our contact click, re-click Select Another/Existing Contact cleanly!
+            if not retried_contact_click and not is_customer_contact_modal_open(page):
+                if single_physical_click(page, "Select Another Contact", sidebar_only=False) or single_physical_click(page, "Select Existing Contact", sidebar_only=False):
+                    retried_contact_click = True
+                    time.sleep(0.6)
+            continue
+        for f in _iter_all_frames_recursive(page):
             try:
                 data = f.evaluate("""
                 () => {
@@ -2964,14 +3750,17 @@ def click_exact_close_tutup_button(page):
     return False
 
 def close_modals_and_return_to_ekeyin_page(page):
+    drain_etrust_modals(page, max_modals=3, allow_new_cancel=True, log_dismissals=False)
     for _ in range(5):
         if not is_customer_contact_modal_open(page):
             break
         add_log("Clicking Close on Customer Contact popup...")
         click_contact_modal_close_button(page)
         time.sleep(0.9)
+        drain_etrust_modals(page, max_modals=2, allow_new_cancel=True, log_dismissals=False)
 
     for _ in range(6):
+        drain_etrust_modals(page, max_modals=2, allow_new_cancel=True, log_dismissals=False)
         if not is_detail_window_open(page) and not is_nric_entry_popup_open(page):
             break
         add_log("Clicking CLOSE | TUTUP...")
@@ -2980,6 +3769,7 @@ def close_modals_and_return_to_ekeyin_page(page):
         time.sleep(1.0)
 
     for _ in range(12):
+        drain_etrust_modals(page, max_modals=2, allow_new_cancel=True, log_dismissals=False)
         if has_visible_item(page, "NEW", sidebar_only=False) and not is_detail_window_open(page):
             return True
         time.sleep(0.5)
@@ -3030,6 +3820,7 @@ def extraction_worker(filepath=None, queued_df=None, queue_label="", source_file
     with state_lock:
         state["status_mode"] = ""
         state["status_alert"] = ""
+        state["last_skip_message"] = ""
     with _telemetry_lock:
         _last_live_emit[0] = 0.0
         _pending_recent_ids.clear()
@@ -3054,14 +3845,19 @@ def extraction_worker(filepath=None, queued_df=None, queue_label="", source_file
         for idx, row in df.iterrows():
             t1 = str(row.iloc[5]).strip()
             t2 = str(row.iloc[6]).strip()
-            if (t1 and t1.lower() != "nan") or (t2 and t2.lower() != "nan"):
+            if _has_enriched_phone(t1, t2):
                 continue
+            # Clear any non-phone placeholder (e.g. legacy NEW_CUSTOMER/SKIPPED) so skipped rows stay strictly Not Enriched
+            df.iloc[idx, 5] = ""
+            df.iloc[idx, 6] = ""
             cid_k = _make_record_key(row.iloc[0], row.iloc[3])
-            if cid_k and cid_k in _led_recs and _led_recs[cid_k].get("status") == "ENRICHED":
-                # Auto-fill from ledger so already-enriched numbers are never re-queried
-                df.iloc[idx, 5] = _led_recs[cid_k].get("tel1", "")
-                df.iloc[idx, 6] = _led_recs[cid_k].get("tel2", "")
-                continue
+            if cid_k and cid_k in _led_recs:
+                rec_l = _led_recs[cid_k]
+                if rec_l.get("status") == "ENRICHED" and _has_enriched_phone(rec_l.get("tel1", ""), rec_l.get("tel2", "")):
+                    # Auto-fill from ledger so already-enriched numbers are never re-queried
+                    df.iloc[idx, 5] = rec_l.get("tel1", "")
+                    df.iloc[idx, 6] = rec_l.get("tel2", "")
+                    continue
             nric_val = str(row.iloc[3]).strip()
             if nric_val and nric_val.lower() != "nan":
                 pending_indices.append(idx)
@@ -3138,6 +3934,38 @@ def extraction_worker(filepath=None, queued_df=None, queue_label="", source_file
             context = browser.new_context(**_ctx_kwargs)
             page = context.new_page()
             page.set_default_timeout(15000)
+
+            # Universal native browser alert()/confirm()/prompt() auto-handler
+            _native_dialog_lock = threading.Lock()
+            _native_dialogs = []
+
+            def _on_native_dialog(dialog):
+                try:
+                    dtype = str(getattr(dialog, "type", "") or "alert")
+                    raw_msg = str(getattr(dialog, "message", "") or "")
+                    clean_msg = _clean_screen_text(raw_msg) or f"Native {dtype} dialog"
+                    with _native_dialog_lock:
+                        _native_dialogs.append((time.time(), dtype, clean_msg))
+                        if len(_native_dialogs) > 30:
+                            del _native_dialogs[:-30]
+                    low_m = clean_msg.lower()
+                    if dtype == "confirm" and ("new customer" in low_m or "create a customer" in low_m):
+                        add_log(f'Dismissed native {dtype} [Cancel]: "{clean_msg}"')
+                        dialog.dismiss()
+                    else:
+                        add_log(f'Dismissed native {dtype} [OK]: "{clean_msg}"')
+                        dialog.accept()
+                except Exception:
+                    try:
+                        dialog.accept()
+                    except Exception:
+                        pass
+
+            def _get_native_dialogs_since(since_ts):
+                with _native_dialog_lock:
+                    return [m for (ts, _dt, m) in _native_dialogs if ts >= since_ts]
+
+            page.on("dialog", _on_native_dialog)
             page.goto("https://etrust.my.coway.com", wait_until="domcontentloaded", timeout=60000)
 
             add_log("Navigating to Sales -> Order -> eKey-in...")
@@ -3196,7 +4024,7 @@ def extraction_worker(filepath=None, queued_df=None, queue_label="", source_file
 
             batch_start_time = time.time()
             completed_in_session = 0
-            add_log("Enrichment active (2-min stall watchdog & 10/20/30 skip escalation enabled).")
+            add_log(f"Enrichment active (2-min stall watchdog & {MAX_CONSECUTIVE_SKIPS}-skip auto-stop enabled).")
 
             # Start 2-minute (120s) stall watchdog once enrichment loop begins
             last_progress_ts[0] = time.time()
@@ -3225,28 +4053,38 @@ def extraction_worker(filepath=None, queued_df=None, queue_label="", source_file
                     )
 
             consecutive_skips = 0
-            def _record_row_outcome(saved):
-                nonlocal consecutive_skips
+            last_skip_screen_msg = ""
+            def _record_row_outcome(saved, skip_screen_msg="", row_id_lbl=""):
+                nonlocal consecutive_skips, last_skip_screen_msg
                 if saved:
                     consecutive_skips = 0
                 else:
+                    if skip_screen_msg:
+                        last_skip_screen_msg = skip_screen_msg
+                        with state_lock:
+                            state["last_skip_message"] = skip_screen_msg
+                    if row_id_lbl and skip_screen_msg:
+                        add_log(f'Skipped [{row_id_lbl}]: Screen message -> "{skip_screen_msg}"')
                     consecutive_skips += 1
-                    if consecutive_skips == 10:
-                        add_log("⚠️ Warning: 10 consecutive numbers skipped! Ringing bell — please monitor browser.")
-                        play_alert_bell("Glass")
-                    elif consecutive_skips == 20:
-                        add_log("⚠️ Warning: 20 consecutive numbers skipped! Ringing bell — S2 will auto-stop at 30 skips.")
-                        play_alert_bell("Glass")
-                    elif consecutive_skips >= 30:
-                        add_log("🛑 Auto-Stop: 30 consecutive numbers skipped! Force-stopping enrichment & saving Excel...")
-                        play_alert_bell("Sosumi")
-                        raise _S2SkipLimitStop(
-                            f"S2 stopped automatically after 30 consecutive skipped numbers. "
-                            f"Saved partial Excel ({output_filename}) with {saved_in_session} enriched rows."
+                    if consecutive_skips >= MAX_CONSECUTIVE_SKIPS:
+                        live_diag = capture_dom_screen_text(
+                            page,
+                            fallback_reason=last_skip_screen_msg or "No screen alert detected (page timeout)",
+                            recent_texts=[last_skip_screen_msg] if last_skip_screen_msg else None,
                         )
+                        last_skip_screen_msg = live_diag
+                        with state_lock:
+                            state["last_skip_message"] = live_diag
+                        stop_banner = f'Auto-stopped after {MAX_CONSECUTIVE_SKIPS} consecutive skips — Last screen message: "{live_diag}"'
+                        add_log(f"🛑 {stop_banner} (saving already-enriched progress...)")
+                        play_alert_bell("Sosumi")
+                        raise _S2SkipLimitStop(stop_banner)
 
             for pos, idx in enumerate(pending_indices):
                 row_saved_this_iter = False
+                row_iter_ts = time.time()
+                row_popup_texts = []
+                row_skip_msg = ""
                 _check_s2_stall()
                 if not wait_if_remotely_paused(file_label, current_done, total_rows, saved_in_session, last_nric, session_code):
                     if stall_triggered_event.is_set():
@@ -3258,6 +4096,8 @@ def extraction_worker(filepath=None, queued_df=None, queue_label="", source_file
                             _check_s2_stall()
                         raise InterruptedError("Stopped by user.")
 
+                cid_val = str(df.iloc[idx, 0]).strip() if len(df.columns) > 0 else ""
+                ord_val = str(df.iloc[idx, 1]).strip() if len(df.columns) > 1 else ""
                 raw_nric = str(df.iloc[idx, 3]).strip()
                 if raw_nric.endswith(".0"):
                     raw_nric = raw_nric[:-2]
@@ -3265,6 +4105,12 @@ def extraction_worker(filepath=None, queued_df=None, queue_label="", source_file
                 if clean_nric.isdigit() and len(clean_nric) < 12:
                     clean_nric = clean_nric.zfill(12)
                 last_nric = clean_nric
+                row_id_lbl = cid_val or clean_nric or f"Row {idx+1}"
+
+                # Clear any stray modal/overlay left on screen before starting this row
+                for dm in drain_etrust_modals(page, max_modals=3, allow_new_cancel=True, log_dismissals=True):
+                    if dm.get("text"):
+                        row_popup_texts.append(dm["text"])
 
                 if is_customer_contact_modal_open(page) or is_detail_window_open(page):
                     close_modals_and_return_to_ekeyin_page(page)
@@ -3273,21 +4119,37 @@ def extraction_worker(filepath=None, queued_df=None, queue_label="", source_file
                     add_log("Clicking NEW...")
                     single_physical_click(page, "NEW", sidebar_only=False)
                     time.sleep(1.2)
+                    for dm in drain_etrust_modals(page, max_modals=2, allow_new_cancel=True, log_dismissals=True):
+                        if dm.get("text"):
+                            row_popup_texts.append(dm["text"])
                     if not is_nric_entry_popup_open(page):
                         single_physical_click(page, "NEW", sidebar_only=False)
                         time.sleep(1.5)
+                        for dm in drain_etrust_modals(page, max_modals=2, allow_new_cancel=True, log_dismissals=True):
+                            if dm.get("text"):
+                                row_popup_texts.append(dm["text"])
 
                 if not is_nric_entry_popup_open(page):
-                    add_log(f"FAILED: Could not open NEW popup for Row {idx+1} (NRIC: {clean_nric}). Skipping row.")
-                    _record_row_outcome(False)
+                    row_popup_texts.extend(_get_native_dialogs_since(row_iter_ts))
+                    row_skip_msg = capture_dom_screen_text(
+                        page,
+                        fallback_reason="Page timeout — could not open NEW popup",
+                        recent_texts=row_popup_texts,
+                    )
+                    _record_row_outcome(False, skip_screen_msg=row_skip_msg, row_id_lbl=row_id_lbl)
                     _check_s2_stall()
                     continue
 
                 add_log(f"[Row {idx+1}/{total_rows}] Entering NRIC: {clean_nric} & SOF: AAA_...")
                 if not fill_ekeyin_popup(page, clean_nric):
-                    add_log(f"FAILED: Could not type NRIC/SOF for Row {idx+1} ({clean_nric}).")
+                    row_popup_texts.extend(_get_native_dialogs_since(row_iter_ts))
+                    row_skip_msg = capture_dom_screen_text(
+                        page,
+                        fallback_reason="Page timeout — could not fill NRIC/SOF input fields",
+                        recent_texts=row_popup_texts,
+                    )
                     close_modals_and_return_to_ekeyin_page(page)
-                    _record_row_outcome(False)
+                    _record_row_outcome(False, skip_screen_msg=row_skip_msg, row_id_lbl=row_id_lbl)
                     _check_s2_stall()
                     continue
 
@@ -3295,38 +4157,52 @@ def extraction_worker(filepath=None, queued_df=None, queue_label="", source_file
                 add_log("Clicking Confirm...")
                 single_physical_click(page, "Confirm", sidebar_only=False)
 
-                popup_status = wait_and_handle_customer_popup(page, timeout_sec=10.0)
+                popup_res = wait_and_handle_customer_popup(
+                    page,
+                    timeout_sec=10.0,
+                    native_dialog_getter=lambda: _get_native_dialogs_since(row_iter_ts),
+                )
+                popup_status = popup_res.get("status", "NONE") if isinstance(popup_res, dict) else str(popup_res or "NONE")
+                for pt in (popup_res.get("texts") or [] if isinstance(popup_res, dict) else []):
+                    if pt and pt not in row_popup_texts:
+                        row_popup_texts.append(pt)
+
                 if popup_status == "NEW_CANCEL":
-                    add_log(f"New Customer popup detected for {clean_nric}. Clicked Cancel.")
-                    df.iloc[idx, 5] = "NEW_CUSTOMER"
-                    mark_row_enriched(
-                        df.iloc[idx, 0], df.iloc[idx, 1], df.iloc[idx, 2], clean_nric, df.iloc[idx, 4],
-                        "NEW_CUSTOMER", "", source_file=file_label,
-                        row_date=(df.iloc[idx, 7] if len(df.columns) > 7 else ""),
-                        row_batch=(df.iloc[idx, 8] if len(df.columns) > 8 else ""),
+                    # Strictly leave skipped row as Not Enriched (empty phones, never marked Enriched in ledger)
+                    df.iloc[idx, 5] = ""
+                    df.iloc[idx, 6] = ""
+                    row_popup_texts.extend(_get_native_dialogs_since(row_iter_ts))
+                    row_skip_msg = capture_dom_screen_text(
+                        page,
+                        fallback_reason="New Customer popup — no existing customer record",
+                        recent_texts=row_popup_texts,
                     )
-                    _save_s2_temp_progress(df, temp_output_filepath)
-                    last_progress_ts[0] = time.time()
                     time.sleep(0.8)
                     close_modals_and_return_to_ekeyin_page(page)
                 else:
-                    if popup_status == "GOV_OK":
-                        add_log("Government Customer popup detected — clicked OK and continuing...")
-                    elif popup_status == "AJAX_OK":
-                        add_log("Ajax error popup detected — clicked OK and continuing...")
-                    elif popup_status == "EXISTING_OK":
-                        add_log("Clicked OK on existing customer popup.")
-
                     add_log("Clicking Select Another Contact...")
-                    if click_select_another_contact(page, timeout_sec=12.0):
+                    if click_select_another_contact(page, timeout_sec=12.0, captured_texts=row_popup_texts):
                         time.sleep(1.2)
-                        phones = extract_phones_from_latest_contact_row(page)
-                        t1_val = phones.get("tel1", "").strip()
-                        t2_val = phones.get("tel2", "").strip()
+                        # Clear any post-click notice overlay before reading contact grid
+                        for dm in drain_etrust_modals(page, max_modals=2, allow_new_cancel=False, log_dismissals=True):
+                            if dm.get("text") and dm["text"] not in row_popup_texts:
+                                row_popup_texts.append(dm["text"])
+                        phones = extract_phones_from_latest_contact_row(page, captured_texts=row_popup_texts)
+                        raw_t1 = phones.get("tel1", "").strip()
+                        raw_t2 = phones.get("tel2", "").strip()
+                        t1_val = _normalize_malaysian_phone(raw_t1) if _is_real_enriched_phone(raw_t1) else ""
+                        t2_val = _normalize_malaysian_phone(raw_t2) if _is_real_enriched_phone(raw_t2) else ""
                         row_cnt = phones.get("rowCount", 1)
 
-                        if not t1_val and not t2_val:
-                            add_log(f"FAILED: No phone numbers found for {clean_nric} (checked bottom row {row_cnt}).")
+                        if not _has_enriched_phone(t1_val, t2_val):
+                            df.iloc[idx, 5] = ""
+                            df.iloc[idx, 6] = ""
+                            row_popup_texts.extend(_get_native_dialogs_since(row_iter_ts))
+                            row_skip_msg = capture_dom_screen_text(
+                                page,
+                                fallback_reason=f"No phone fields on page (checked bottom contact row {row_cnt})",
+                                recent_texts=row_popup_texts,
+                            )
                         else:
                             df.iloc[idx, 5] = t1_val
                             df.iloc[idx, 6] = t2_val
@@ -3349,7 +4225,14 @@ def extraction_worker(filepath=None, queued_df=None, queue_label="", source_file
                             add_log("FAILED: Could not return cleanly to eKey-in page. Retrying close...")
                             close_modals_and_return_to_ekeyin_page(page)
                     else:
-                        add_log(f"FAILED: 'Select Another Contact' button not found for {clean_nric}.")
+                        df.iloc[idx, 5] = ""
+                        df.iloc[idx, 6] = ""
+                        row_popup_texts.extend(_get_native_dialogs_since(row_iter_ts))
+                        row_skip_msg = capture_dom_screen_text(
+                            page,
+                            fallback_reason="Page timeout — 'Select Another Contact' button not found",
+                            recent_texts=row_popup_texts,
+                        )
                         close_modals_and_return_to_ekeyin_page(page)
 
                 completed_in_session += 1
@@ -3367,15 +4250,13 @@ def extraction_worker(filepath=None, queued_df=None, queue_label="", source_file
                         "percent": int((current_done / max(1, total_rows)) * 100),
                         "eta": eta_str
                     }
-                cid_val = str(df.iloc[idx, 0]).strip() if len(df.columns) > 0 else ""
-                ord_val = str(df.iloc[idx, 1]).strip() if len(df.columns) > 1 else ""
                 _hb_metrics["current"] = current_done
                 _hb_metrics["saved"] = saved_in_session
                 _hb_metrics["current_item"] = clean_nric
                 id_entry = {"customer_id": cid_val, "order_no": ord_val, "nric": clean_nric, "saved": True} if row_saved_this_iter else None
                 emit_live_progress(file_label, current_done, total_rows, saved_in_session, clean_nric, session_code, new_id_entry=id_entry)
 
-                _record_row_outcome(row_saved_this_iter)
+                _record_row_outcome(row_saved_this_iter, skip_screen_msg=row_skip_msg, row_id_lbl=row_id_lbl)
                 _check_s2_stall()
 
             watchdog_stop_event.set()
@@ -3406,16 +4287,31 @@ def extraction_worker(filepath=None, queued_df=None, queue_label="", source_file
     except _S2SkipLimitStop as sk_err:
         run_outcome = "skip_limit"
         fp_fin, fn_fin, cnt_fin = _finalize_now(open_file=True) if df is not None else ("", "", 0)
+        enriched_now = already_done + saved_in_session
+        current_done = enriched_now
+        remaining_unenriched = max(0, total_rows - enriched_now)
+        stop_msg = str(sk_err).strip() or SKIP_LIMIT_ALERT_MSG
         error_trace = (
-            f"S2 stopped automatically after 30 consecutive skipped numbers. "
-            f"Saved {fn_fin or 'partial output'} ({cnt_fin} enriched rows)."
+            f"{stop_msg}. "
+            f"Saved {cnt_fin} enriched rows to {fn_fin or 'partial output'} "
+            f"({remaining_unenriched} skipped/unreached rows remain Not Enriched for re-enrich)."
         )
         add_log(f"🔔 {error_trace}")
         with state_lock:
             state["status_mode"] = "skip_limit"
-            state["status_alert"] = f"Auto-Stopped (30 skips) — saved {cnt_fin} rows to {fn_fin or 'Excel'}."
+            state["status_alert"] = (
+                f"{stop_msg} (saved {cnt_fin} rows to {fn_fin})"
+                if fn_fin
+                else stop_msg
+            )
+            state["progress"] = {
+                "current": enriched_now,
+                "total": total_rows,
+                "percent": int((enriched_now / max(1, total_rows)) * 100),
+                "eta": "Stopped (10 Skips)",
+            }
         if fn_fin:
-            add_log(f"[System] Saved completed rows to {fn_fin}. Unfinished rows stay UNENRICHED for 1-click resume!")
+            add_log(f"[System] Saved {cnt_fin} enriched rows to {fn_fin}. All {remaining_unenriched} skipped & unreached rows remain Not Enriched for 1-click resume!")
     except InterruptedError:
         fp_fin, fn_fin, cnt_fin = _finalize_now(open_file=True) if df is not None else ("", "", 0)
         if stall_triggered_event.is_set():
@@ -4436,6 +5332,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <div class="progress-track" id="pTrack">
       <div class="progress-fill" id="progressBar"></div>
     </div>
+    <div id="statusAlertBanner" style="display:none;margin:10px 0 6px;padding:9px 11px;border-radius:10px;border:1px solid rgba(244,63,94,0.45);background:rgba(136,19,55,0.28);color:#fecdd3;font-size:11.5px;line-height:1.45;font-weight:600;word-break:break-word;"></div>
 
     <div id="logBox" class="log-box"></div>
   </section>
@@ -4742,7 +5639,7 @@ function updateLiveStatusPill(data) {
     text = 'Stalled (Stopped)';
   } else if (data.status_mode === 'skip_limit') {
     mode = 'error';
-    text = 'Stopped (30 Skips)';
+    text = 'Stopped (10 Skips)';
   } else if (data.status_mode === 'error') {
     mode = 'error';
     text = 'Error';
@@ -4763,7 +5660,7 @@ function updateLiveStatusPill(data) {
   } else if (lastStatusKey === 'running' && mode === 'stalled') {
     showToast(data.status_alert || 'S2 stalled >2 min — auto-stopped & saved partial Excel.', 'warn', 5500);
   } else if (lastStatusKey === 'running' && mode === 'error') {
-    showToast(data.status_alert || 'S2 stopped automatically — partial Excel saved.', 'error', 5500);
+    showToast(data.status_alert || 'Auto-stopped after 10 consecutive skips — check for blocking pop-up', 'error', 6500);
   }
   lastStatusKey = mode;
 }
@@ -4771,7 +5668,7 @@ function updateLiveStatusPill(data) {
 function classifyLog(line) {
   if (line.includes('Saved Row') || line.includes('Session finished')) return 'ok';
   if (line.includes('FAILED') || line.includes('🛑')) return 'err';
-  if (line.includes('⚠️') || line.includes('⏱️') || line.includes('🔔') || line.includes('Stopped') || line.includes('New Customer')) return 'warn';
+  if (line.includes('⚠️') || line.includes('⏱️') || line.includes('🔔') || line.includes('Stopped') || line.includes('Skipped [') || line.includes('Dismissed pop-up') || line.includes('Dismissed native') || line.includes('New Customer')) return 'warn';
   if (line.includes('[System]')) return 'sys';
   return '';
 }
@@ -4869,33 +5766,65 @@ async function checkForUpdate() {
   const btn = document.getElementById('checkUpdateBtn');
   if (btn) { btn.disabled = true; btn.textContent = 'Checking...'; }
   try {
-    const res = await fetch('/api/check_update');
-    const data = await res.json();
-    if (!data.ok) {
-      showToast(data.error || 'Could not check for updates.', 'error', 3400);
+    let res;
+    try {
+      res = await fetch('/api/check_update', { cache: 'no-store' });
+    } catch (netErr) {
+      showToast('Local server offline — please quit and reopen the app.', 'error', 5000);
+      return;
+    }
+    let rawText = '';
+    try {
+      rawText = await res.text();
+    } catch (readErr) {
+      showToast('Local server offline — please quit and reopen the app.', 'error', 5000);
+      return;
+    }
+    let data = null;
+    try {
+      data = rawText ? JSON.parse(rawText) : null;
+    } catch (parseErr) {
+      showToast(`Update check failed (HTTP ${res.status}) — unexpected local server response.`, 'error', 5000);
+      return;
+    }
+    if (!res.ok || !data || !data.ok) {
+      const errMsg = (data && data.error)
+        ? data.error
+        : `Remote update check failed (HTTP ${res.status}).`;
+      showToast(errMsg, 'error', 5400);
       return;
     }
     if (data.update_available) {
       pendingUpdateInfo = data;
-      document.getElementById('updateModalDesc').textContent =
-        `Update v${data.current_version} → v${data.latest_version} is ready. Your license.txt, telemetry_config.json, and Excel_Files/ stay untouched.`;
-      const notesEl = document.getElementById('updateNotesBox');
-      if (data.notes) {
-        notesEl.textContent = data.notes;
-        notesEl.style.display = 'block';
-      } else {
-        notesEl.style.display = 'none';
+      const descEl = document.getElementById('updateModalDesc');
+      if (descEl) {
+        descEl.textContent =
+          `Update v${data.current_version} → v${data.latest_version} is ready. Your license.txt, telemetry_config.json, and Excel_Files/ stay untouched.`;
       }
-      document.getElementById('updateFeedback').textContent = '';
-      document.getElementById('applyUpdateBtn').disabled = false;
-      document.getElementById('applyUpdateBtn').textContent = 'Download & Restart';
-      document.getElementById('updateModal').classList.add('open');
-      showToast(`Update v${data.latest_version} available!`, 'info', 3000);
+      const notesEl = document.getElementById('updateNotesBox');
+      if (notesEl) {
+        if (data.notes) {
+          notesEl.textContent = data.notes;
+          notesEl.style.display = 'block';
+        } else {
+          notesEl.style.display = 'none';
+        }
+      }
+      const fbEl = document.getElementById('updateFeedback');
+      if (fbEl) fbEl.textContent = '';
+      const applyBtn = document.getElementById('applyUpdateBtn');
+      if (applyBtn) {
+        applyBtn.disabled = false;
+        applyBtn.textContent = 'Download & Restart';
+      }
+      const modalEl = document.getElementById('updateModal');
+      if (modalEl) modalEl.classList.add('open');
+      showToast(`Update v${data.latest_version} available!`, 'info', 3400);
     } else {
-      showToast(data.message || `Up to date (v${data.current_version}).`, 'success', 3200);
+      showToast(data.message || `Up to date (v${data.current_version}).`, 'success', 3400);
     }
   } catch (e) {
-    showToast('Update check failed — verify local server connection.', 'error', 3000);
+    showToast(`Update check error: ${(e && e.message) ? e.message : 'unexpected UI error.'}`, 'error', 5000);
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = 'Check for Update'; }
   }
@@ -4905,34 +5834,44 @@ async function applyPendingUpdate() {
   if (!pendingUpdateInfo || !pendingUpdateInfo.download_url) return;
   const btn = document.getElementById('applyUpdateBtn');
   const fb = document.getElementById('updateFeedback');
-  btn.disabled = true;
-  btn.textContent = 'Updating...';
-  fb.style.color = '#6ee7b7';
-  fb.textContent = 'Downloading & verifying new S2 engine...';
+  if (btn) { btn.disabled = true; btn.textContent = 'Updating...'; }
+  if (fb) {
+    fb.style.color = '#6ee7b7';
+    fb.textContent = 'Downloading & verifying new S2 engine...';
+  }
   try {
-    const res = await fetch('/api/apply_update', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ download_url: pendingUpdateInfo.download_url, version: pendingUpdateInfo.latest_version })
-    });
-    const out = await res.json();
-    if (out.ok) {
-      fb.style.color = '#34d399';
-      fb.textContent = out.message || 'Updated! Restarting S2...';
+    let res;
+    try {
+      res = await fetch('/api/apply_update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ download_url: pendingUpdateInfo.download_url, version: pendingUpdateInfo.latest_version })
+      });
+    } catch (netErr) {
+      const msg = 'Local server offline — please quit and reopen the app.';
+      if (fb) { fb.style.color = '#fb7185'; fb.textContent = msg; }
+      showToast(msg, 'error', 5000);
+      if (btn) { btn.disabled = false; btn.textContent = 'Download & Restart'; }
+      return;
+    }
+    const rawText = await res.text();
+    let out = null;
+    try { out = rawText ? JSON.parse(rawText) : null; } catch (e) {}
+    if (out && out.ok) {
+      if (fb) { fb.style.color = '#34d399'; fb.textContent = out.message || 'Updated! Restarting S2...'; }
       showToast(out.message || 'Update installed — restarting S2...', 'success', 4000);
       setTimeout(() => { window.location.reload(); }, 2800);
     } else {
-      fb.style.color = '#fb7185';
-      fb.textContent = out.error || 'Update failed.';
-      showToast(out.error || 'Update failed.', 'error', 3600);
-      btn.disabled = false;
-      btn.textContent = 'Download & Restart';
+      const errMsg = (out && out.error) ? out.error : `Update failed (HTTP ${res.status}).`;
+      if (fb) { fb.style.color = '#fb7185'; fb.textContent = errMsg; }
+      showToast(errMsg, 'error', 5000);
+      if (btn) { btn.disabled = false; btn.textContent = 'Download & Restart'; }
     }
   } catch (e) {
-    fb.style.color = '#fb7185';
-    fb.textContent = 'Network error applying update.';
-    btn.disabled = false;
-    btn.textContent = 'Download & Restart';
+    const msg = `Update error: ${(e && e.message) ? e.message : 'unexpected failure.'}`;
+    if (fb) { fb.style.color = '#fb7185'; fb.textContent = msg; }
+    showToast(msg, 'error', 5000);
+    if (btn) { btn.disabled = false; btn.textContent = 'Download & Restart'; }
   }
 }
 
@@ -5009,6 +5948,16 @@ async function fetchStatus() {
     document.getElementById('progressText').textContent = (!data.is_running && data.status_alert)
       ? data.status_alert
       : (p.total > 0 ? `${p.current} of ${p.total} rows processed` : 'Ready to enrich');
+    const alertBanner = document.getElementById('statusAlertBanner');
+    if (alertBanner) {
+      if (!data.is_running && data.status_alert) {
+        alertBanner.style.display = 'block';
+        alertBanner.textContent = '🛑 ' + data.status_alert;
+      } else {
+        alertBanner.style.display = 'none';
+        alertBanner.textContent = '';
+      }
+    }
     const frac = Math.max(0, Math.min(1, (Number(p.percent) || 0) / 100));
     document.getElementById('progressBar').style.transform = `scaleX(${frac})`;
 
@@ -5138,12 +6087,16 @@ class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
 class RequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args): pass
     def _send_json(self, data, status=200):
-        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
+        raw = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -5243,6 +6196,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "stop_requested": state["stop_requested"],
                 "status_mode": state.get("status_mode", ""),
                 "status_alert": state.get("status_alert", ""),
+                "last_skip_message": state.get("last_skip_message", ""),
                 "logs": list(state["logs"]),
                 "progress": state["progress"],
                 "license": verify_license(),
@@ -5253,7 +6207,13 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "version": _load_version_info().get("version", "1.0.0"),
             })
         elif parsed.path == "/api/check_update":
-            self._send_json(check_for_update())
+            try:
+                res = check_for_update()
+                if not isinstance(res, dict):
+                    res = {"ok": False, "error_code": "server_error", "error": "Unexpected update check response format."}
+                self._send_json(res, 200)
+            except Exception as e:
+                self._send_json({"ok": False, "error_code": "server_error", "error": f"Update check internal error: {e}"}, 200)
         elif parsed.path == "/api/download":
             filename = qs.get("file", [""])[0]
             safe_fn = os.path.basename(filename)
@@ -5420,10 +6380,15 @@ class RequestHandler(BaseHTTPRequestHandler):
             _ensure_playwright_chromium_async()
             self._send_json({"ok": True, "chromium_setup": dict(chromium_setup_state)})
         elif parsed.path == "/api/apply_update":
-            length = int(self.headers.get("Content-Length", 0))
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
-            res = apply_engine_update(body.get("download_url", ""), body.get("version", ""))
-            self._send_json(res, 200 if res.get("ok") else 400)
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                res = apply_engine_update(body.get("download_url", ""), body.get("version", ""))
+                if not isinstance(res, dict):
+                    res = {"ok": False, "error": "Unexpected update response format."}
+                self._send_json(res, 200 if res.get("ok") else 400)
+            except Exception as e:
+                self._send_json({"ok": False, "error": f"Failed to apply update: {e}"}, 500)
         else:
             self.send_error(404)
 
@@ -5486,6 +6451,7 @@ def _open_standalone_ui_window(port):
 
 def run_app():
     _seed_frozen_defaults()
+    _start_windows_keep_awake_daemon()
     _ensure_playwright_chromium_async()
     if _IS_FROZEN and _is_port_listening_local(PORT):
         _open_standalone_ui_window(PORT)

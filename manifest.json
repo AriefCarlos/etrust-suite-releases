@@ -1,21 +1,21 @@
 {
-  "version": "1.5.5",
-  "release_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/tag/v1.5.5",
+  "version": "1.5.6",
+  "release_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/tag/v1.5.6",
   "s1": {
-    "version": "1.5.5",
+    "version": "1.5.6",
     "url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s1_extractor.py",
-    "mac_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.5/ETrust_S1_Only_Mac_App.zip",
-    "win_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.5/ETrust_S1_Only_Win_App.zip"
+    "mac_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.6/ETrust_S1_Only_Mac_App.zip",
+    "win_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.6/ETrust_S1_Only_Win_App.zip"
   },
   "s2": {
-    "version": "1.5.5",
+    "version": "1.5.6",
     "url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s2_enricher.py",
-    "mac_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.5/ETrust_S2_Only_Mac_App.zip",
-    "win_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.5/ETrust_S2_Only_Win_App.zip"
+    "mac_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.6/ETrust_S2_Only_Mac_App.zip",
+    "win_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.6/ETrust_S2_Only_Win_App.zip"
   },
-  "s1_version": "1.5.5",
+  "s1_version": "1.5.6",
   "s1_url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s1_extractor.py",
-  "s2_version": "1.5.5",
+  "s2_version": "1.5.6",
   "s2_url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s2_enricher.py",
-  "notes": "Standardized 9-column English Master Sheet sync (A:I), fixed cell text clipping and grid borders, hardened S2 live phone enrichment updates, and preserved leading zeros across Mac & Windows."
+  "notes": "Hardened updater with certifi SSL CA bundle, concurrent Master Sheet LockService retries, S2 10-skip auto-stop & recursive all-frame OK modal sweeper, and Windows keep-awake."
 }
