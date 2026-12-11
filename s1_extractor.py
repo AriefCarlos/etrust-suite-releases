@@ -332,7 +332,7 @@ def play_alert_bell(sound="Glass"):
     except Exception:
         play_ding()
 
-def update_prog(done_idx, total, saved):
+def update_prog(done_idx, total, saved, skipped_global=None, leased_others=None, chunk_num=None, force_recheck=None):
     if done_idx <= 0 or _loop_t0[0] is None:
         _loop_t0[0] = time.time()
     pct = round((done_idx / total) * 100, 1) if total > 0 else 0.0
@@ -343,7 +343,18 @@ def update_prog(done_idx, total, saved):
     elif total > 0 and done_idx >= total:
         eta = "0s"
     with state_lock:
-        state["progress"] = {"current": done_idx, "total": total, "saved": saved, "percent": pct, "eta": eta}
+        prev = state.get("progress") or {}
+        state["progress"] = {
+            "current": done_idx,
+            "total": total,
+            "saved": saved,
+            "percent": pct,
+            "eta": eta,
+            "skipped_global_checked": int(prev.get("skipped_global_checked", 0) if skipped_global is None else skipped_global),
+            "leased_by_others": int(prev.get("leased_by_others", 0) if leased_others is None else leased_others),
+            "chunk_num": int(prev.get("chunk_num", 0) if chunk_num is None else chunk_num),
+            "force_recheck": bool(prev.get("force_recheck", False) if force_recheck is None else force_recheck),
+        }
 
 
 def add_log(msg):
@@ -3421,6 +3432,131 @@ class _TabCrashError(Exception):
 class _StallTimeoutError(Exception):
     pass
 
+class _SessionKickoutError(Exception):
+    pass
+
+S1_CHUNK_SIZE = 40
+
+def _s1_relay_post_retry(payload, timeout=25.0, max_retries=4):
+    """Post to ETrust_Fleet_Relay.gs with exponential backoff on relay_busy / lock / transient errors."""
+    cfg = _load_telemetry_config()
+    cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
+    if not cloud_url.startswith(("http://", "https://")):
+        return None
+    body = dict(payload or {})
+    body.setdefault("relay_secret", cfg.get("relay_secret") or DEFAULT_RELAY_SECRET)
+    body.setdefault("device_id", DEVICE_ID)
+    delays = (1.5, 3.0, 6.0, 10.0)
+    last_res = None
+    for attempt in range(max_retries + 1):
+        res = _post_json_safe(cloud_url, body, timeout=timeout, log_errors=False)
+        if isinstance(res, dict) and res.get("ok"):
+            return res
+        last_res = res
+        err_s = str((res or {}).get("error") or "").lower()
+        retryable = (
+            res is None
+            or (isinstance(res, dict) and res.get("retryable"))
+            or any(t in err_s for t in ("relay_busy", "lock", "timeout", "timed out", "temporarily", "429", "502", "503", "504"))
+        )
+        if retryable and attempt < min(max_retries, len(delays)):
+            time.sleep(delays[attempt] + random.uniform(0.1, 0.5))
+        else:
+            break
+    return last_res
+
+def _s1_checked_status(start_num, end_num, session_code="", force_recheck=False):
+    return _s1_relay_post_retry(
+        {
+            "action": "s1_checked_status",
+            "start_id": int(start_num),
+            "end_id": int(end_num),
+            "session_code": str(session_code or ""),
+            "force_recheck": bool(force_recheck),
+        },
+        timeout=25.0,
+        max_retries=2,
+    )
+
+def _s1_claim_chunk(start_num, end_num, session_code, chunk_size=S1_CHUNK_SIZE, force_recheck=False, cursor=0):
+    dev_lbl = _resolve_teammate_name(DEVICE_ID) or _resolve_first_name() or DEVICE_ID
+    return _s1_relay_post_retry(
+        {
+            "action": "s1_chunk_claim",
+            "device_label": dev_lbl,
+            "session_code": str(session_code or ""),
+            "start_id": int(start_num),
+            "end_id": int(end_num),
+            "chunk_size": int(chunk_size or S1_CHUNK_SIZE),
+            "force_recheck": bool(force_recheck),
+            "cursor": int(cursor or 0),
+            "ttl_sec": 900,
+        },
+        timeout=30.0,
+        max_retries=4,
+    )
+
+def _s1_commit_and_claim_next(lease_id, confirmed_ids, session_code, next_claim=None):
+    payload = {
+        "action": "s1_chunk_commit",
+        "lease_id": str(lease_id or ""),
+        "session_code": str(session_code or ""),
+        "confirmed_checked_ids": [int(x) for x in (confirmed_ids or []) if int(x) > 0],
+        "release_unchecked": True,
+    }
+    if isinstance(next_claim, dict):
+        payload["next_claim"] = next_claim
+    return _s1_relay_post_retry(payload, timeout=30.0, max_retries=4)
+
+def _s1_release_chunk_lease(lease_id, confirmed_ids, session_code):
+    if not lease_id and not confirmed_ids:
+        return None
+    try:
+        return _s1_relay_post_retry(
+            {
+                "action": "s1_chunk_release",
+                "lease_id": str(lease_id or ""),
+                "session_code": str(session_code or ""),
+                "confirmed_checked_ids": [int(x) for x in (confirmed_ids or []) if int(x) > 0],
+            },
+            timeout=20.0,
+            max_retries=3,
+        )
+    except Exception:
+        return None
+
+def _is_session_kicked_out(page):
+    """Detect e-Trust login redirect, duplicate login kickout, or expired session."""
+    try:
+        if page is None or page.is_closed():
+            return False, ""
+        url_low = str(page.url or "").lower()
+        if any(tok in url_low for tok in ("login.do", "/login", "logout.do", "sessionexpire", "sessionout")):
+            return True, f"Redirected to login page ({page.url})"
+        probe = page.evaluate(
+            """() => {
+                const pw = document.querySelector("input[type='password'], p.login_btn a");
+                if (pw && pw.offsetParent !== null) return "LOGIN_FORM_VISIBLE";
+                const txt = ((document.body && document.body.innerText) || "").slice(0, 1200).toLowerCase();
+                const cues = [
+                    "session expired", "session has expired", "logged in from another",
+                    "duplicate login", "another device", "please login again",
+                    "session timeout", "unauthorized access", "invalid session"
+                ];
+                for (const c of cues) {
+                    if (txt.includes(c)) return "CUE:" + c;
+                }
+                return "";
+            }""",
+            timeout=2500,
+        )
+        if probe:
+            return True, f"e-Trust session ended ({probe})"
+    except Exception as e:
+        if _is_crash_exception(e):
+            raise _TabCrashError(f"Browser tab crashed checking session state: {e}")
+    return False, ""
+
 def _is_crash_exception(exc):
     cls_name = type(exc).__name__.lower()
     msg = str(exc).lower()
@@ -3460,7 +3596,7 @@ def is_page_crashed(page, crash_event=None):
             return True
         return False
 
-def extraction_worker(start_num, count, force_bypass=False):
+def extraction_worker(start_num, count, force_bypass=False, force_recheck=False):
     end_num = start_num + count - 1
     timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
     temp_excel_filename = f"S1_running_{start_num}_{timestamp_str}.xlsx"
@@ -3480,6 +3616,15 @@ def extraction_worker(start_num, count, force_bypass=False):
     last_current_str = str(start_num)
     bell_already_rung = False
 
+    # v2.1.0 Global S1 Checked Memory & Parallel Chunk Leasing state
+    skipped_global_checked = 0
+    leased_by_others = 0
+    active_lease_id = ""
+    chunk_confirmed_ids = []
+    chunk_num = 0
+    total_confirmed_this_run = 0
+    recheck_cursor = start_num
+
     page_crashed_event = threading.Event()
     stall_triggered_event = threading.Event()
     watchdog_stop_event = threading.Event()
@@ -3494,19 +3639,50 @@ def extraction_worker(start_num, count, force_bypass=False):
         _last_live_emit[0] = 0.0
         _pending_recent_ids.clear()
 
-    # v1.5.0 Normal Unblocked Extraction: always extract the full requested start_id -> end_id range
-    # without pausing, waiting for approval, or skipping ranges. Fire 1 non-blocking info-only Excel check to S3.
-    target_nums = [start_num + k for k in range(count)]
+    # v2.1.0 Pre-flight Global Checked Memory status check (read-only, non-blocking fallback if offline)
     _send_info_only_excel_dup_check(start_num, end_num, session_code)
+    total_work = int(count)
+    preflight = _s1_checked_status(start_num, end_num, session_code=session_code, force_recheck=force_recheck)
+    if isinstance(preflight, dict) and preflight.get("ok"):
+        skipped_global_checked = 0 if force_recheck else int(preflight.get("range_checked_count") or 0)
+        leased_by_others = int(preflight.get("range_leased_count") or 0)
+        avail_cnt = int(preflight.get("range_available_count") or 0)
+        if force_recheck:
+            add_log(f"🔄 Force Re-check ENABLED — will re-scan all {count} IDs in {range_label} (other laptops leased: {leased_by_others}).")
+        else:
+            add_log(
+                f"🧠 Global Checked Memory: {skipped_global_checked}/{count} IDs already checked, "
+                f"{leased_by_others} leased by other laptops, {avail_cnt} available to scan."
+            )
+            if avail_cnt > 0:
+                total_work = avail_cnt
+            else:
+                msg_all_done = (
+                    f"All {count} IDs in {range_label} are already checked in Global Checked Memory "
+                    f"({skipped_global_checked} checked, {leased_by_others} leased by other laptops). "
+                    f"Enable 'Force Re-check' to re-scan."
+                )
+                add_log(f"✅ {msg_all_done}")
+                update_prog(0, 0, 0, skipped_global=skipped_global_checked, leased_others=leased_by_others, chunk_num=0, force_recheck=force_recheck)
+                with state_lock:
+                    state["status_mode"] = "completed"
+                    state["status_alert"] = msg_all_done
+                    state["is_running"] = False
+                    state["is_paused"] = False
+                    state["stop_requested"] = False
+                play_ding()
+                return
+    else:
+        add_log("ℹ️ Global Checked Memory relay check skipped (offline/timeout) — will retry when claiming chunks.")
 
-    total_work = len(target_nums)
+    update_prog(0, total_work, 0, skipped_global=skipped_global_checked, leased_others=leased_by_others, chunk_num=0, force_recheck=force_recheck)
     emit_telemetry(
         "started", "Running", range_label,
-        current=0, total=total_work, saved=0, current_item=str(target_nums[0]) if target_nums else last_current_str,
+        current=0, total=total_work, saved=0, current_item=str(start_num),
         send_telegram=True, session_code=session_code,
         range_start=start_num, range_end=end_num,
         range_warned=True,
-        auto_skip_mode=True,
+        auto_skip_mode=not force_recheck,
     )
 
     # Background 10-second heartbeat + 4-second remote command poller (stays active even during login/MFA)
@@ -3514,7 +3690,7 @@ def extraction_worker(start_num, count, force_bypass=False):
     _hb_metrics = {
         "current": 0,
         "saved": 0,
-        "current_item": str(target_nums[0]) if target_nums else last_current_str,
+        "current_item": str(start_num),
     }
     def _heartbeat_and_cmd_worker():
         last_hb = time.time()
@@ -3655,8 +3831,8 @@ def extraction_worker(start_num, count, force_bypass=False):
             else:
                 add_log("Step D warning: Will retry expanding Link bar on first matching record.")
 
-            update_prog(0, count, 0)
-            add_log("Starting Customer ID extraction (2-min stall watchdog & crash guard active)...")
+            update_prog(0, total_work, 0, skipped_global=skipped_global_checked, leased_others=leased_by_others, chunk_num=0, force_recheck=force_recheck)
+            add_log("Starting Parallel Chunk-Leased Customer ID extraction (Global Checked Memory + 2-min stall watchdog & crash guard active)...")
 
             # Start 2-minute (120s) stall watchdog once extraction loop begins
             last_extract_ts[0] = time.time()
@@ -3687,403 +3863,561 @@ def extraction_worker(start_num, count, force_bypass=False):
                         f"Last extracted Customer ID: {last_saved_customer_id or 'None'}."
                     )
 
-            for idx, current_num in enumerate(target_nums):
-                if not wait_if_remotely_paused(range_label, checked_cnt, total_work, len(extracted_records), last_saved_customer_id or last_current_str, session_code):
-                    if stall_triggered_event.is_set():
-                        _check_watchdog_and_crash(last_current_str)
-                    add_log("Stop requested. Saving Excel and closing...")
-                    run_outcome = "paused"
-                    break
-                with state_lock:
-                    if state["stop_requested"]:
+            # Claim initial chunk of 40 unchecked, unleased IDs from Cloud Relay (fallback to sequential scan if Relay unreachable)
+            relay_leasing_active = True
+            pending_chunk_ids = []
+            local_fallback_cursor = start_num
+            first_claim = _s1_claim_chunk(
+                start_num, end_num, session_code=session_code, chunk_size=S1_CHUNK_SIZE,
+                force_recheck=force_recheck, cursor=recheck_cursor,
+            )
+            if isinstance(first_claim, dict) and first_claim.get("ok"):
+                active_lease_id = str(first_claim.get("lease_id") or "")
+                pending_chunk_ids = [int(x) for x in (first_claim.get("ids") or []) if int(x) > 0]
+                skipped_global_checked = int(first_claim.get("skipped_checked_in_range") or 0)
+                leased_by_others = int(first_claim.get("leased_by_others_in_range") or 0)
+                rem_avail = int(first_claim.get("remaining_available") or 0)
+                total_work = max(len(pending_chunk_ids) + rem_avail, len(pending_chunk_ids))
+                if pending_chunk_ids:
+                    chunk_num = 1
+                    add_log(
+                        f"🤝 Claimed Chunk #{chunk_num}: {len(pending_chunk_ids)} IDs "
+                        f"({pending_chunk_ids[0]} → {pending_chunk_ids[-1]}) · "
+                        f"Auto-skipped: {skipped_global_checked} · Other laptops: {leased_by_others}"
+                    )
+                else:
+                    add_log(f"✅ No free IDs remaining in {range_label} (auto-skipped: {skipped_global_checked}, leased by others: {leased_by_others}).")
+                update_prog(0, total_work, 0, skipped_global=skipped_global_checked, leased_others=leased_by_others, chunk_num=chunk_num, force_recheck=force_recheck)
+            else:
+                relay_leasing_active = False
+                pending_chunk_ids = [start_num + k for k in range(count)]
+                total_work = len(pending_chunk_ids)
+                add_log("⚠️ Could not reach Cloud Relay for chunk leasing — running safe sequential local fallback.")
+
+            stop_loop_now = False
+            while pending_chunk_ids and not stop_loop_now:
+                for current_num in pending_chunk_ids:
+                    if not wait_if_remotely_paused(range_label, checked_cnt, total_work, len(extracted_records), last_saved_customer_id or last_current_str, session_code):
                         if stall_triggered_event.is_set():
                             _check_watchdog_and_crash(last_current_str)
-                        add_log("Stop requested. Saving Excel and closing...")
+                        add_log("Stop requested. Releasing remaining chunk IDs, saving Excel and closing...")
                         run_outcome = "paused"
+                        stop_loop_now = True
                         break
-
-                current_str = str(current_num)
-                last_current_str = current_str
-                _check_watchdog_and_crash(current_str)
-                add_log(f"[{idx+1}/{total_work}] Searching Customer ID {current_str}...")
-
-                try:
-                    target = page
-                    for f in page.frames:
-                        try:
-                            if f.locator("th:has-text('Customer'), td:has-text('Customer'), label:has-text('Customer')").count() > 0:
-                                target = f
-                                break
-                        except Exception as fe:
-                            if _is_crash_exception(fe):
-                                raise _TabCrashError(f"Browser tab crashed (Aw, Snap!) while scanning frames at Customer ID {current_str}: {fe}")
-
-                    # Step E: Enter Customer ID
-                    typed = False
-                    try:
-                        cust_loc = target.locator("input[placeholder*='Customer' i], input[name*='cust' i], input[id*='cust' i]")
-                        if cust_loc.count() > 0 and cust_loc.first.is_visible():
-                            cust_loc.first.fill("")
-                            cust_loc.first.fill(current_str)
-                            typed = True
-                    except Exception as ee:
-                        if _is_crash_exception(ee):
-                            raise _TabCrashError(f"Browser tab crashed (Aw, Snap!) entering Customer ID {current_str}: {ee}")
-
-                    if not typed:
-                        typed = target.evaluate("""
-                        (val) => {
-                            const labels = Array.from(document.querySelectorAll('th, td, label, span'));
-                            for (const lbl of labels) {
-                                if ((lbl.innerText || '').trim() === 'Customer' && lbl.offsetParent !== null) {
-                                    const nextEl = lbl.nextElementSibling;
-                                    if (nextEl) {
-                                        const inp = nextEl.tagName === 'INPUT' ? nextEl : nextEl.querySelector('input');
-                                        if (inp) {
-                                            inp.value = '';
-                                            inp.focus();
-                                            inp.value = val;
-                                            inp.dispatchEvent(new Event('input', { bubbles: true }));
-                                            inp.dispatchEvent(new Event('change', { bubbles: true }));
-                                            return true;
-                                        }
-                                    }
-                                }
-                            }
-                            return false;
-                        }
-                        """, current_str)
-
-                    if not sleep_interruptible(0.3):
-                        if stall_triggered_event.is_set():
-                            _check_watchdog_and_crash(current_str)
-                        run_outcome = "paused"
-                        break
-
-                    # Step F: Click Search (1 time, NO Enter key)
-                    try:
-                        search_btn = target.locator("a:has-text('Search'), button:has-text('Search')").last
-                        search_btn.click(force=True)
-                    except Exception as se:
-                        if _is_crash_exception(se):
-                            raise _TabCrashError(f"Browser tab crashed (Aw, Snap!) clicking Search at Customer ID {current_str}: {se}")
-                        target.evaluate("""
-                        () => {
-                            const els = Array.from(document.querySelectorAll('a, button, span, div'));
-                            for (const el of els) {
-                                const txt = (el.innerText || '').trim();
-                                if ((txt === 'Search' || txt.endsWith('Search')) && el.offsetParent !== null) {
-                                    el.click();
-                                    return true;
-                                }
-                            }
-                            return false;
-                        }
-                        """)
-
-                    if not sleep_interruptible(2.2):
-                        if stall_triggered_event.is_set():
-                            _check_watchdog_and_crash(current_str)
-                        run_outcome = "paused"
-                        break
-
-                    # -------------------------------------------------------------
-                    # STEP G & STEP H: ROW 1 ONLY UNDER 'Branch Code' -> 'HS Basic Info'
-                    # Bounded retry (max 3 attempts) + strict AUIGrid cell check so empty/no-customer-ID rows NEVER loop!
-                    # -------------------------------------------------------------
-                    popup_page = None
-                    popup_frame = None
-                    is_sep_win = False
-                    grid_status = "NO_DATA"
-
-                    for _pop_attempt in range(3):
-                        _check_watchdog_and_crash(current_str)
-                        with state_lock:
-                            if state["stop_requested"]:
-                                raise InterruptedError("Stopped by user.")
-
-                        grid_status = target.evaluate("""
-                        () => {
-                            document.querySelectorAll('[data-s1a-branch-row1]').forEach(e => e.removeAttribute('data-s1a-branch-row1'));
-
-                            const bodyText = (document.body.innerText || '').toLowerCase();
-                            if (bodyText.includes('no data to display') || bodyText.includes('no data found') || bodyText.includes('no record found')) {
-                                return 'NO_DATA';
-                            }
-
-                            let branchHeader = null;
-                            const allHeaders = Array.from(document.querySelectorAll('th, td, div, span'));
-                            for (const h of allHeaders) {
-                                if ((h.innerText || '').trim() === 'Branch Code' && h.offsetParent !== null) {
-                                    const r = h.getBoundingClientRect();
-                                    if (r.width > 20 && r.height > 10) {
-                                        branchHeader = h;
-                                        break;
-                                    }
-                                }
-                            }
-
-                            if (branchHeader) {
-                                const hRect = branchHeader.getBoundingClientRect();
-                                const bodyCells = Array.from(document.querySelectorAll('.aui-grid-body-panel td, .aui-grid-body-panel div.aui-grid-cell'));
-                                let bestCell = null;
-                                let minTop = 999999;
-
-                                for (const cell of bodyCells) {
-                                    if (cell.offsetParent === null) continue;
-                                    const txt = (cell.innerText || cell.textContent || '').trim();
-                                    if (!txt || txt.toLowerCase().includes('no data')) continue;
-                                    const r = cell.getBoundingClientRect();
-                                    if (r.width < 15 || r.height < 12 || r.height > 65) continue;
-                                    const cellCenterX = r.left + (r.width / 2);
-                                    if (cellCenterX >= hRect.left - 5 && cellCenterX <= hRect.right + 5 && r.top >= hRect.bottom - 5) {
-                                        if (r.top < minTop) {
-                                            minTop = r.top;
-                                            bestCell = cell;
-                                        }
-                                    }
-                                }
-
-                                if (bestCell) {
-                                    bestCell.setAttribute('data-s1a-branch-row1', 'true');
-                                    return 'FOUND';
-                                }
-                            }
-
-                            // Strict fallback: ONLY non-empty cells inside AUIGrid body panel (never search form tables!)
-                            const auiCells = Array.from(document.querySelectorAll('.aui-grid-body-panel td, .aui-grid-body-panel div.aui-grid-cell'));
-                            for (const cell of auiCells) {
-                                if (cell.offsetParent === null) continue;
-                                const txt = (cell.innerText || cell.textContent || '').trim();
-                                if (!txt || txt.toLowerCase().includes('no data')) continue;
-                                const r = cell.getBoundingClientRect();
-                                if (r.width >= 15 && r.height >= 12 && r.height <= 65) {
-                                    cell.setAttribute('data-s1a-branch-row1', 'true');
-                                    return 'FOUND';
-                                }
-                            }
-
-                            return 'NO_DATA';
-                        }
-                        """)
-
-                        if grid_status == "NO_DATA":
-                            add_log(f"  No record found for {current_str}. Skipping.")
+                    with state_lock:
+                        if state["stop_requested"]:
+                            if stall_triggered_event.is_set():
+                                _check_watchdog_and_crash(last_current_str)
+                            add_log("Stop requested. Releasing remaining chunk IDs, saving Excel and closing...")
+                            run_outcome = "paused"
+                            stop_loop_now = True
                             break
 
-                        # Step G: Click Row 1 cell under 'Branch Code'
-                        branch_cell_loc = target.locator("[data-s1a-branch-row1='true']").first
-                        if branch_cell_loc.count() > 0:
-                            branch_cell_loc.scroll_into_view_if_needed()
-                            branch_cell_loc.click()
-                        else:
-                            time.sleep(0.4)
+                    current_str = str(current_num)
+                    last_current_str = current_str
+                    _check_watchdog_and_crash(current_str)
+                    kicked, kick_rsn = _is_session_kicked_out(page)
+                    if kicked:
+                        raise _SessionKickoutError(kick_rsn)
+
+                    add_log(f"[{checked_cnt + 1}/{max(total_work, checked_cnt + 1)}] [Chunk #{max(1, chunk_num)}] Searching Customer ID {current_str}...")
+
+                    try:
+                        target = page
+                        for f in page.frames:
+                            try:
+                                if f.locator("th:has-text('Customer'), td:has-text('Customer'), label:has-text('Customer')").count() > 0:
+                                    target = f
+                                    break
+                            except Exception as fe:
+                                if _is_crash_exception(fe):
+                                    raise _TabCrashError(f"Browser tab crashed (Aw, Snap!) while scanning frames at Customer ID {current_str}: {fe}")
+
+                        # Step E: Enter Customer ID
+                        typed = False
+                        try:
+                            cust_loc = target.locator("input[placeholder*='Customer' i], input[name*='cust' i], input[id*='cust' i]")
+                            if cust_loc.count() > 0 and cust_loc.first.is_visible():
+                                cust_loc.first.fill("")
+                                cust_loc.first.fill(current_str)
+                                typed = True
+                        except Exception as ee:
+                            if _is_crash_exception(ee):
+                                raise _TabCrashError(f"Browser tab crashed (Aw, Snap!) entering Customer ID {current_str}: {ee}")
+
+                        if not typed:
+                            typed = target.evaluate("""
+                            (val) => {
+                                const labels = Array.from(document.querySelectorAll('th, td, label, span'));
+                                for (const lbl of labels) {
+                                    if ((lbl.innerText || '').trim() === 'Customer' && lbl.offsetParent !== null) {
+                                        const nextEl = lbl.nextElementSibling;
+                                        if (nextEl) {
+                                            const inp = nextEl.tagName === 'INPUT' ? nextEl : nextEl.querySelector('input');
+                                            if (inp) {
+                                                inp.value = '';
+                                                inp.focus();
+                                                inp.value = val;
+                                                inp.dispatchEvent(new Event('input', { bubbles: true }));
+                                                inp.dispatchEvent(new Event('change', { bubbles: true }));
+                                                return true;
+                                            }
+                                        }
+                                    }
+                                }
+                                return false;
+                            }
+                            """, current_str)
+
+                        if not typed:
+                            kicked2, kick_rsn2 = _is_session_kicked_out(page)
+                            if kicked2:
+                                raise _SessionKickoutError(kick_rsn2)
+                            add_log(f"  ⚠️ Search input not visible for {current_str} — NOT marking as checked (leaving unchecked for retry).")
+                            recheck_cursor = max(recheck_cursor, current_num + 1)
+                            continue
+
+                        if not sleep_interruptible(0.3):
+                            if stall_triggered_event.is_set():
+                                _check_watchdog_and_crash(current_str)
+                            run_outcome = "paused"
+                            stop_loop_now = True
+                            break
+
+                        # Step F: Click Search (1 time, NO Enter key)
+                        try:
+                            search_btn = target.locator("a:has-text('Search'), button:has-text('Search')").last
+                            search_btn.click(force=True)
+                        except Exception as se:
+                            if _is_crash_exception(se):
+                                raise _TabCrashError(f"Browser tab crashed (Aw, Snap!) clicking Search at Customer ID {current_str}: {se}")
+                            target.evaluate("""
+                            () => {
+                                const els = Array.from(document.querySelectorAll('a, button, span, div'));
+                                for (const el of els) {
+                                    const txt = (el.innerText || '').trim();
+                                    if ((txt === 'Search' || txt.endsWith('Search')) && el.offsetParent !== null) {
+                                        el.click();
+                                        return true;
+                                    }
+                                }
+                                return false;
+                            }
+                            """)
+
+                        if not sleep_interruptible(2.2):
+                            if stall_triggered_event.is_set():
+                                _check_watchdog_and_crash(current_str)
+                            run_outcome = "paused"
+                            stop_loop_now = True
+                            break
+
+                        # -------------------------------------------------------------
+                        # STEP G & STEP H: ROW 1 ONLY UNDER 'Branch Code' -> 'HS Basic Info'
+                        # Critical Accuracy Rule: ONLY mark confirmed NO_DATA when grid/page is genuinely rendered
+                        # without session expiry or network error.
+                        # -------------------------------------------------------------
+                        popup_page = None
+                        popup_frame = None
+                        is_sep_win = False
+                        grid_status = "GRID_MISSING"
+                        popup_failed_after_found = False
+
+                        for _pop_attempt in range(3):
+                            _check_watchdog_and_crash(current_str)
+                            with state_lock:
+                                if state["stop_requested"]:
+                                    raise InterruptedError("Stopped by user.")
+
+                            grid_status = target.evaluate("""
+                            () => {
+                                document.querySelectorAll('[data-s1a-branch-row1]').forEach(e => e.removeAttribute('data-s1a-branch-row1'));
+
+                                const pw = document.querySelector("input[type='password'], p.login_btn a");
+                                if (pw && pw.offsetParent !== null) return 'SESSION_EXPIRED';
+
+                                const bodyText = (document.body.innerText || '').toLowerCase();
+                                if (bodyText.includes('session expired') || bodyText.includes('session has expired') || bodyText.includes('duplicate login') || bodyText.includes('logged in from another') || bodyText.includes('please login again')) {
+                                    return 'SESSION_EXPIRED';
+                                }
+                                if (bodyText.includes('no data to display') || bodyText.includes('no data found') || bodyText.includes('no record found')) {
+                                    return 'NO_DATA_CONFIRMED';
+                                }
+
+                                let branchHeader = null;
+                                const allHeaders = Array.from(document.querySelectorAll('th, td, div, span'));
+                                for (const h of allHeaders) {
+                                    if ((h.innerText || '').trim() === 'Branch Code' && h.offsetParent !== null) {
+                                        const r = h.getBoundingClientRect();
+                                        if (r.width > 20 && r.height > 10) {
+                                            branchHeader = h;
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                if (branchHeader) {
+                                    const hRect = branchHeader.getBoundingClientRect();
+                                    const bodyCells = Array.from(document.querySelectorAll('.aui-grid-body-panel td, .aui-grid-body-panel div.aui-grid-cell'));
+                                    let bestCell = null;
+                                    let minTop = 999999;
+
+                                    for (const cell of bodyCells) {
+                                        if (cell.offsetParent === null) continue;
+                                        const txt = (cell.innerText || cell.textContent || '').trim();
+                                        if (!txt || txt.toLowerCase().includes('no data')) continue;
+                                        const r = cell.getBoundingClientRect();
+                                        if (r.width < 15 || r.height < 12 || r.height > 65) continue;
+                                        const cellCenterX = r.left + (r.width / 2);
+                                        if (cellCenterX >= hRect.left - 5 && cellCenterX <= hRect.right + 5 && r.top >= hRect.bottom - 5) {
+                                            if (r.top < minTop) {
+                                                minTop = r.top;
+                                                bestCell = cell;
+                                            }
+                                        }
+                                    }
+
+                                    if (bestCell) {
+                                        bestCell.setAttribute('data-s1a-branch-row1', 'true');
+                                        return 'FOUND';
+                                    }
+                                    return 'NO_DATA_CONFIRMED';
+                                }
+
+                                const auiPanel = document.querySelector('.aui-grid-body-panel');
+                                if (auiPanel) {
+                                    const auiCells = Array.from(auiPanel.querySelectorAll('td, div.aui-grid-cell'));
+                                    for (const cell of auiCells) {
+                                        if (cell.offsetParent === null) continue;
+                                        const txt = (cell.innerText || cell.textContent || '').trim();
+                                        if (!txt || txt.toLowerCase().includes('no data')) continue;
+                                        const r = cell.getBoundingClientRect();
+                                        if (r.width >= 15 && r.height >= 12 && r.height <= 65) {
+                                            cell.setAttribute('data-s1a-branch-row1', 'true');
+                                            return 'FOUND';
+                                        }
+                                    }
+                                    return 'NO_DATA_CONFIRMED';
+                                }
+
+                                return 'GRID_MISSING';
+                            }
+                            """)
+
+                            if grid_status == "SESSION_EXPIRED":
+                                raise _SessionKickoutError(f"e-Trust session expired/logged out at Customer ID {current_str}.")
+
+                            if grid_status == "NO_DATA_CONFIRMED":
+                                add_log(f"  No record found for {current_str} (confirmed). Skipping.")
+                                break
+
+                            if grid_status == "GRID_MISSING":
+                                if _pop_attempt < 1:
+                                    time.sleep(0.8)
+                                    continue
+                                kicked3, kick_rsn3 = _is_session_kicked_out(page)
+                                if kicked3:
+                                    raise _SessionKickoutError(kick_rsn3)
+                                add_log(f"  ⚠️ e-Trust grid unavailable for {current_str} (network/render glitch) — NOT marking checked.")
+                                break
+
+                            # Step G: Click Row 1 cell under 'Branch Code'
+                            branch_cell_loc = target.locator("[data-s1a-branch-row1='true']").first
+                            if branch_cell_loc.count() > 0:
+                                branch_cell_loc.scroll_into_view_if_needed()
+                                branch_cell_loc.click()
+                            else:
+                                time.sleep(0.4)
+                                continue
+
+                            if not sleep_interruptible(0.5):
+                                if stall_triggered_event.is_set():
+                                    _check_watchdog_and_crash(current_str)
+                                raise InterruptedError("Stopped by user.")
+
+                            # Step H: Click 'HS Basic Info' (javascript:fn_basicInfo())
+                            hs_btn = target.locator("a[href*='fn_basicInfo' i], a:has-text('HS Basic Info')")
+                            if hs_btn.count() == 0 or not hs_btn.first.is_visible():
+                                click_box_with_arrow(page)
+                                time.sleep(0.5)
+
+                            if hs_btn.count() > 0 and hs_btn.first.is_visible():
+                                try:
+                                    hs_btn.first.click()
+                                except Exception:
+                                    try:
+                                        hs_btn.first.click(force=True)
+                                    except Exception:
+                                        pass
+
+                            try:
+                                target.evaluate("""
+                                () => {
+                                    const s = document.createElement('script');
+                                    s.textContent = "if (typeof fn_basicInfo === 'function') { fn_basicInfo(); }";
+                                    (document.head || document.documentElement).appendChild(s);
+                                    s.remove();
+                                }
+                                """)
+                            except Exception as pe:
+                                if _is_crash_exception(pe):
+                                    raise _TabCrashError(f"Browser tab crashed (Aw, Snap!) opening Basic Info at Customer ID {current_str}: {pe}")
+
+                            for _ in range(8):
+                                if not sleep_interruptible(0.4):
+                                    if stall_triggered_event.is_set():
+                                        _check_watchdog_and_crash(current_str)
+                                    raise InterruptedError("Stopped by user.")
+                                popup_page, popup_frame, is_sep_win = find_basic_info_popup(page)
+                                if popup_frame:
+                                    break
+
+                            if popup_frame:
+                                break
+                            elif _pop_attempt < 2:
+                                add_log(f"  Retrying Basic Info popup for {current_str} ({_pop_attempt + 2}/3)...")
+                                click_box_with_arrow(page)
+                                time.sleep(0.4)
+                            else:
+                                add_log(f"  ⚠️ Basic Info popup timed out for {current_str} after 3 attempts — NOT marking as checked.")
+                                popup_failed_after_found = True
+
+                        if grid_status == "NO_DATA_CONFIRMED":
+                            # Confirmed empty by rendered HS Configuration grid -> mark checked!
+                            chunk_confirmed_ids.append(current_num)
+                            total_confirmed_this_run += 1
+                            last_completed_num = current_num
+                            recheck_cursor = max(recheck_cursor, current_num + 1)
+                            checked_cnt += 1
+                            _hb_metrics["current"] = checked_cnt
+                            _hb_metrics["saved"] = len(extracted_records)
+                            _hb_metrics["current_item"] = current_str
+                            update_prog(checked_cnt, total_work, len(extracted_records), skipped_global=skipped_global_checked, leased_others=leased_by_others, chunk_num=chunk_num, force_recheck=force_recheck)
+                            emit_live_progress(range_label, checked_cnt, total_work, len(extracted_records), last_saved_customer_id or current_str, session_code)
+                            continue
+
+                        if grid_status == "GRID_MISSING" or popup_failed_after_found or not popup_frame:
+                            # Unconfirmed (network glitch / popup timeout) -> DO NOT add to chunk_confirmed_ids!
+                            recheck_cursor = max(recheck_cursor, current_num + 1)
+                            checked_cnt += 1
+                            _hb_metrics["current"] = checked_cnt
+                            _hb_metrics["saved"] = len(extracted_records)
+                            _hb_metrics["current_item"] = current_str
+                            update_prog(checked_cnt, total_work, len(extracted_records), skipped_global=skipped_global_checked, leased_others=leased_by_others, chunk_num=chunk_num, force_recheck=force_recheck)
                             continue
 
                         if not sleep_interruptible(0.5):
                             if stall_triggered_event.is_set():
                                 _check_watchdog_and_crash(current_str)
-                            raise InterruptedError("Stopped by user.")
+                            run_outcome = "paused"
+                            stop_loop_now = True
+                            break
 
-                        # Step H: Click 'HS Basic Info' (javascript:fn_basicInfo())
-                        hs_btn = target.locator("a[href*='fn_basicInfo' i], a:has-text('HS Basic Info')")
-                        if hs_btn.count() == 0 or not hs_btn.first.is_visible():
-                            click_box_with_arrow(page)
-                            time.sleep(0.5)
-
-                        if hs_btn.count() > 0 and hs_btn.first.is_visible():
-                            try:
-                                hs_btn.first.click()
-                            except Exception:
-                                try:
-                                    hs_btn.first.click(force=True)
-                                except Exception:
-                                    pass
-
+                        # Step I: Non-blocking unmask of NRIC Stars
                         try:
-                            target.evaluate("""
+                            popup_frame.evaluate("""
                             () => {
-                                const s = document.createElement('script');
-                                s.textContent = "if (typeof fn_basicInfo === 'function') { fn_basicInfo(); }";
-                                (document.head || document.documentElement).appendChild(s);
-                                s.remove();
+                                document.querySelectorAll('[data-s1a-nric]').forEach(e => e.removeAttribute('data-s1a-nric'));
+                                const cells = Array.from(document.querySelectorAll('th, td, label, span'));
+                                for (const cell of cells) {
+                                    const t = (cell.innerText || '').trim().toLowerCase().replace(/[:*]/g, '').replace(/\\s+/g, ' ').trim();
+                                    if (t === 'nric/company no' || t === 'nric / company no' || t === 'nric' || t === 'ic no') {
+                                        const next = cell.nextElementSibling;
+                                        if (next) {
+                                            next.setAttribute('data-s1a-nric', 'true');
+                                            const targets = [next, ...Array.from(next.querySelectorAll('*'))];
+                                            for (const el of targets) {
+                                                ['mouseover', 'mouseenter', 'mousemove'].forEach(evt => {
+                                                    el.dispatchEvent(new MouseEvent(evt, { bubbles: true, cancelable: true, view: window }));
+                                                });
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                             """)
-                        except Exception as pe:
-                            if _is_crash_exception(pe):
-                                raise _TabCrashError(f"Browser tab crashed (Aw, Snap!) opening Basic Info at Customer ID {current_str}: {pe}")
+                            nric_target = popup_frame.locator("[data-s1a-nric='true']").first
+                            if nric_target.count() > 0:
+                                try:
+                                    nric_target.hover(force=True, timeout=1200)
+                                except Exception:
+                                    pass
+                        except Exception as ne:
+                            if _is_crash_exception(ne):
+                                raise _TabCrashError(f"Browser tab crashed (Aw, Snap!) unmasking NRIC at Customer ID {current_str}: {ne}")
 
-                        for _ in range(8):
-                            if not sleep_interruptible(0.4):
-                                if stall_triggered_event.is_set():
-                                    _check_watchdog_and_crash(current_str)
-                                raise InterruptedError("Stopped by user.")
-                            popup_page, popup_frame, is_sep_win = find_basic_info_popup(page)
-                            if popup_frame:
-                                break
-
-                        if popup_frame:
+                        if not sleep_interruptible(1.0):
+                            if stall_triggered_event.is_set():
+                                _check_watchdog_and_crash(current_str)
+                            run_outcome = "paused"
+                            stop_loop_now = True
                             break
-                        elif _pop_attempt < 2:
-                            add_log(f"  Retrying Basic Info popup for {current_str} ({_pop_attempt + 2}/3)...")
-                            click_box_with_arrow(page)
-                            time.sleep(0.4)
-                        else:
-                            add_log(f"  No Basic Info popup for {current_str} after 3 attempts (empty row). Skipping.")
-                            grid_status = "NO_DATA"
 
-                    if grid_status == "NO_DATA" or not popup_frame:
-                        last_completed_num = current_num
-                        checked_cnt = idx + 1
-                        _hb_metrics["current"] = checked_cnt
-                        _hb_metrics["saved"] = len(extracted_records)
-                        _hb_metrics["current_item"] = current_str
-                        update_prog(checked_cnt, total_work, len(extracted_records))
-                        emit_live_progress(range_label, checked_cnt, total_work, len(extracted_records), last_saved_customer_id or current_str, session_code)
-                        continue
-
-                    if not sleep_interruptible(0.5):
-                        if stall_triggered_event.is_set():
-                            _check_watchdog_and_crash(current_str)
-                        run_outcome = "paused"
-                        break
-
-                    # Step I: Non-blocking unmask of NRIC Stars
-                    try:
-                        popup_frame.evaluate("""
+                        # Step J: Scoped Scrape ONLY inside the Basic Info popup container (NEVER background AUIGrid headers!)
+                        scraped = popup_frame.evaluate("""
                         () => {
-                            document.querySelectorAll('[data-s1a-nric]').forEach(e => e.removeAttribute('data-s1a-nric'));
-                            const cells = Array.from(document.querySelectorAll('th, td, label, span'));
-                            for (const cell of cells) {
-                                const t = (cell.innerText || '').trim().toLowerCase().replace(/[:*]/g, '').replace(/\\s+/g, ' ').trim();
-                                if (t === 'nric/company no' || t === 'nric / company no' || t === 'nric' || t === 'ic no') {
-                                    const next = cell.nextElementSibling;
-                                    if (next) {
-                                        next.setAttribute('data-s1a-nric', 'true');
-                                        const targets = [next, ...Array.from(next.querySelectorAll('*'))];
-                                        for (const el of targets) {
-                                            ['mouseover', 'mouseenter', 'mousemove'].forEach(evt => {
-                                                el.dispatchEvent(new MouseEvent(evt, { bubbles: true, cancelable: true, view: window }));
-                                            });
-                                        }
-                                        break;
+                            const res = { order_no: '', cust_name: '', nric: '', product: '' };
+
+                            // Find the exact popup container or table that holds 'NRIC/Company No'
+                            let modalRoot = null;
+                            const allTh = Array.from(document.querySelectorAll('th, td, label'));
+                            for (const el of allTh) {
+                                const t = (el.textContent || '').trim().toLowerCase().replace(/[:*]/g, '').replace(/\\s+/g, ' ').trim();
+                                if (t === 'nric/company no' || t === 'nric / company no') {
+                                    modalRoot = el.closest('.popup_wrap, .pop_wrap, .layer_pop, .pop_body, table') || document;
+                                    if (modalRoot.tagName === 'TABLE' && modalRoot.parentElement) {
+                                        modalRoot = modalRoot.parentElement;
                                     }
+                                    break;
                                 }
                             }
+                            if (!modalRoot) modalRoot = document;
+
+                            const getValFromModal = (labels) => {
+                                const cells = Array.from(modalRoot.querySelectorAll('th, td, label'));
+                                for (const cell of cells) {
+                                    if (cell.closest('.aui-grid, .aui-grid-header-panel, .aui-grid-body-panel')) continue;
+                                    const labelTxt = (cell.textContent || cell.innerText || '').trim().toLowerCase().replace(/[:*]/g, '').replace(/\\s+/g, ' ').trim();
+                                    for (const targetLbl of labels) {
+                                        if (labelTxt === targetLbl) {
+                                            const next = cell.nextElementSibling;
+                                            if (next && next.tagName === 'TD') {
+                                                const inp = next.querySelector('input, select, textarea');
+                                                const val = inp ? (inp.value || '').trim() : (next.textContent || next.innerText || '').replace(/\\s+/g, ' ').trim();
+                                                if (val) return val;
+                                            }
+                                        }
+                                    }
+                                }
+                                return '';
+                            };
+
+                            res.order_no = getValFromModal(['order no', 'order no.', 'sales order', 'order number']);
+                            res.cust_name = getValFromModal(['customer name', 'cust name', 'name']);
+                            res.nric = getValFromModal(['nric/company no', 'nric / company no', 'nric', 'ic no', 'nric / passport', 'new ic']);
+                            res.product = getValFromModal(['product', 'product name', 'model', 'stk desc']);
+                            return res;
                         }
                         """)
-                        nric_target = popup_frame.locator("[data-s1a-nric='true']").first
-                        if nric_target.count() > 0:
-                            try:
-                                nric_target.hover(force=True, timeout=1200)
-                            except Exception:
-                                pass
-                    except Exception as ne:
-                        if _is_crash_exception(ne):
-                            raise _TabCrashError(f"Browser tab crashed (Aw, Snap!) unmasking NRIC at Customer ID {current_str}: {ne}")
+                    except (_TabCrashError, _StallTimeoutError, _SessionKickoutError, InterruptedError):
+                        raise
+                    except Exception as iter_exc:
+                        if _is_crash_exception(iter_exc):
+                            raise _TabCrashError(f"Browser tab crashed (Aw, Snap!) at Customer ID {current_str}: {iter_exc}")
+                        kicked_e, kick_rsn_e = _is_session_kicked_out(page)
+                        if kicked_e:
+                            raise _SessionKickoutError(kick_rsn_e)
+                        # Transient timeout / network error on single ID: NEVER mark as checked!
+                        add_log(f"  ⚠️ Network/timeout error at Customer ID {current_str} ({str(iter_exc)[:110]}) — NOT marking checked.")
+                        recheck_cursor = max(recheck_cursor, current_num + 1)
+                        continue
 
-                    if not sleep_interruptible(1.0):
+                    rec = {
+                        "Customer ID": current_str,
+                        "Order Number": scraped["order_no"],
+                        "Customer Name": scraped["cust_name"],
+                        "NRIC": scraped["nric"],
+                        "Product": scraped["product"],
+                        "Date": datetime.now().strftime("%Y-%m-%d"),
+                        "Batch": "",
+                    }
+                    extracted_records.append(rec)
+                    # Confirmed saved record -> add to chunk_confirmed_ids!
+                    chunk_confirmed_ids.append(current_num)
+                    total_confirmed_this_run += 1
+                    with state_lock:
+                        state["current_records"] = list(extracted_records)
+                    if _is_owner_laptop():
+                        save_to_excel(extracted_records, temp_excel_filepath, mirror_desktop=False)
+                    else:
+                        _vault_save_running_checkpoint(session_code, extracted_records, start_num, end_num)
+                    last_extract_ts[0] = time.time()
+                    last_saved_customer_id = current_str
+                    add_log(f"✅ Saved {current_str} | Order: {scraped['order_no']} | {scraped['cust_name']} | {scraped['nric']} | {scraped['product']}")
+
+                    # Step K: Click CLOSE on the Popup and verify closed
+                    if close_basic_info_popup(page, popup_page, is_sep_win):
+                        pass
+                    else:
+                        add_log("  -> Step K warning: Retried closing popup.")
+
+                    # Step L: Loop to next Customer ID in chunk
+                    last_completed_num = current_num
+                    recheck_cursor = max(recheck_cursor, current_num + 1)
+                    checked_cnt += 1
+                    _hb_metrics["current"] = checked_cnt
+                    _hb_metrics["saved"] = len(extracted_records)
+                    _hb_metrics["current_item"] = current_str
+                    update_prog(checked_cnt, total_work, len(extracted_records), skipped_global=skipped_global_checked, leased_others=leased_by_others, chunk_num=chunk_num, force_recheck=force_recheck)
+                    emit_live_progress(
+                        range_label, checked_cnt, total_work, len(extracted_records), current_str, session_code,
+                        new_id_entry={"customer_id": current_str, "order_no": scraped.get("order_no", ""), "saved": True},
+                    )
+                    if not sleep_interruptible(0.6):
                         if stall_triggered_event.is_set():
                             _check_watchdog_and_crash(current_str)
                         run_outcome = "paused"
+                        stop_loop_now = True
                         break
 
-                    # Step J: Scoped Scrape ONLY inside the Basic Info popup container (NEVER background AUIGrid headers!)
-                    scraped = popup_frame.evaluate("""
-                    () => {
-                        const res = { order_no: '', cust_name: '', nric: '', product: '' };
+                if stop_loop_now:
+                    break
 
-                        // Find the exact popup container or table that holds 'NRIC/Company No'
-                        let modalRoot = null;
-                        const allTh = Array.from(document.querySelectorAll('th, td, label'));
-                        for (const el of allTh) {
-                            const t = (el.textContent || '').trim().toLowerCase().replace(/[:*]/g, '').replace(/\\s+/g, ' ').trim();
-                            if (t === 'nric/company no' || t === 'nric / company no') {
-                                modalRoot = el.closest('.popup_wrap, .pop_wrap, .layer_pop, .pop_body, table') || document;
-                                // If closest was just the single table, try its parent container in case popup has multiple tables
-                                if (modalRoot.tagName === 'TABLE' && modalRoot.parentElement) {
-                                    modalRoot = modalRoot.parentElement;
-                                }
-                                break;
-                            }
-                        }
-                        if (!modalRoot) modalRoot = document;
+                if not relay_leasing_active:
+                    break
 
-                        const getValFromModal = (labels) => {
-                            const cells = Array.from(modalRoot.querySelectorAll('th, td, label'));
-                            for (const cell of cells) {
-                                // Never match inside AUIGrid header/body panels
-                                if (cell.closest('.aui-grid, .aui-grid-header-panel, .aui-grid-body-panel')) continue;
-                                const labelTxt = (cell.textContent || cell.innerText || '').trim().toLowerCase().replace(/[:*]/g, '').replace(/\\s+/g, ' ').trim();
-                                for (const targetLbl of labels) {
-                                    if (labelTxt === targetLbl) {
-                                        const next = cell.nextElementSibling;
-                                        if (next && next.tagName === 'TD') {
-                                            const inp = next.querySelector('input, select, textarea');
-                                            const val = inp ? (inp.value || '').trim() : (next.textContent || next.innerText || '').replace(/\\s+/g, ' ').trim();
-                                            if (val) return val;
-                                        }
-                                    }
-                                }
-                            }
-                            return '';
-                        };
-
-                        res.order_no = getValFromModal(['order no', 'order no.', 'sales order', 'order number']);
-                        res.cust_name = getValFromModal(['customer name', 'cust name', 'name']);
-                        res.nric = getValFromModal(['nric/company no', 'nric / company no', 'nric', 'ic no', 'nric / passport', 'new ic']);
-                        res.product = getValFromModal(['product', 'product name', 'model', 'stk desc']);
-                        return res;
-                    }
-                    """)
-                except (_TabCrashError, _StallTimeoutError, InterruptedError):
-                    raise
-                except Exception as iter_exc:
-                    if _is_crash_exception(iter_exc):
-                        raise _TabCrashError(f"Browser tab crashed (Aw, Snap!) at Customer ID {current_str}: {iter_exc}")
-                    raise
-
-                rec = {
-                    "Customer ID": current_str,
-                    "Order Number": scraped["order_no"],
-                    "Customer Name": scraped["cust_name"],
-                    "NRIC": scraped["nric"],
-                    "Product": scraped["product"],
-                    "Date": datetime.now().strftime("%Y-%m-%d"),
-                    "Batch": "",
-                }
-                extracted_records.append(rec)
-                with state_lock:
-                    state["current_records"] = list(extracted_records)
-                if _is_owner_laptop():
-                    save_to_excel(extracted_records, temp_excel_filepath, mirror_desktop=False)
-                else:
-                    _vault_save_running_checkpoint(session_code, extracted_records, start_num, end_num)
-                last_extract_ts[0] = time.time()
-                last_saved_customer_id = current_str
-                add_log(f"✅ Saved {current_str} | Order: {scraped['order_no']} | {scraped['cust_name']} | {scraped['nric']} | {scraped['product']}")
-
-                # Step K: Click CLOSE on the Popup and verify closed
-                if close_basic_info_popup(page, popup_page, is_sep_win):
-                    pass
-                else:
-                    add_log("  -> Step K warning: Retried closing popup.")
-
-                # Step L: Loop to next Customer ID (+1)
-                last_completed_num = current_num
-                checked_cnt = idx + 1
-                _hb_metrics["current"] = checked_cnt
-                _hb_metrics["saved"] = len(extracted_records)
-                _hb_metrics["current_item"] = current_str
-                update_prog(checked_cnt, total_work, len(extracted_records))
-                emit_live_progress(
-                    range_label, checked_cnt, total_work, len(extracted_records), current_str, session_code,
-                    new_id_entry={"customer_id": current_str, "order_no": scraped.get("order_no", ""), "saved": True},
+                # Chunk finished cleanly: atomically commit confirmed checked IDs + claim next chunk!
+                dev_lbl_now = _resolve_teammate_name(DEVICE_ID) or _resolve_first_name() or DEVICE_ID
+                commit_res = _s1_commit_and_claim_next(
+                    active_lease_id,
+                    chunk_confirmed_ids,
+                    session_code=session_code,
+                    next_claim={
+                        "device_id": DEVICE_ID,
+                        "device_label": dev_lbl_now,
+                        "session_code": session_code,
+                        "start_id": start_num,
+                        "end_id": end_num,
+                        "chunk_size": S1_CHUNK_SIZE,
+                        "force_recheck": force_recheck,
+                        "cursor": recheck_cursor,
+                        "ttl_sec": 900,
+                    },
                 )
-                if not sleep_interruptible(0.6):
-                    if stall_triggered_event.is_set():
-                        _check_watchdog_and_crash(current_str)
-                    run_outcome = "paused"
+                if isinstance(commit_res, dict) and commit_res.get("ok"):
+                    add_log(
+                        f"🧠 Committed Chunk #{chunk_num} ({len(chunk_confirmed_ids)} confirmed checked -> "
+                        f"{commit_res.get('interval_count', '?')} compressed intervals)."
+                    )
+                    chunk_confirmed_ids = []
+                    active_lease_id = ""
+                    nc = commit_res.get("next_claim") if isinstance(commit_res.get("next_claim"), dict) else {}
+                    if nc.get("ok"):
+                        active_lease_id = str(nc.get("lease_id") or "")
+                        pending_chunk_ids = [int(x) for x in (nc.get("ids") or []) if int(x) > 0]
+                        skipped_global_checked = int(nc.get("skipped_checked_in_range") or skipped_global_checked)
+                        leased_by_others = int(nc.get("leased_by_others_in_range") or 0)
+                        rem_av = int(nc.get("remaining_available") or 0)
+                        total_work = max(checked_cnt + len(pending_chunk_ids) + rem_av, checked_cnt)
+                        if pending_chunk_ids:
+                            chunk_num += 1
+                            add_log(
+                                f"🤝 Claimed Chunk #{chunk_num}: {len(pending_chunk_ids)} IDs "
+                                f"({pending_chunk_ids[0]} → {pending_chunk_ids[-1]}) · Remaining: {rem_av}"
+                            )
+                            update_prog(checked_cnt, total_work, len(extracted_records), skipped_global=skipped_global_checked, leased_others=leased_by_others, chunk_num=chunk_num, force_recheck=force_recheck)
+                        else:
+                            if nc.get("waiting_for_other_leases"):
+                                add_log(f"✅ All available chunks done! ({leased_by_others} remaining IDs are actively being finished by other laptops.)")
+                            else:
+                                add_log(f"✅ Range {range_label} 100% completed across Global Checked Memory!")
+                            break
+                    else:
+                        add_log("⚠️ Next chunk claim failed — ending batch cleanly and preserving saved rows.")
+                        break
+                else:
+                    add_log("⚠️ Could not commit chunk to Cloud Relay (will release on exit). Ending batch safely.")
                     break
 
             watchdog_stop_event.set()
@@ -4092,6 +4426,15 @@ def extraction_worker(start_num, count, force_bypass=False):
                 browser.close()
             except Exception:
                 pass
+    except _SessionKickoutError as ske:
+        run_outcome = "error"
+        error_trace = f"Session kicked out / expired: {ske}"
+        add_log(f"🔐 {error_trace} — releasing remaining unchecked chunk IDs & saving {len(extracted_records)} rows...")
+        with state_lock:
+            state["status_mode"] = "error"
+            state["status_alert"] = f"e-Trust Session Expired at ID {last_current_str} — unchecked IDs released back to pool; saved {len(extracted_records)} rows."
+        play_alert_bell("Sosumi")
+        bell_already_rung = True
     except _TabCrashError as ce:
         run_outcome = "crashed"
         error_trace = str(ce)
@@ -4146,6 +4489,16 @@ def extraction_worker(start_num, count, force_bypass=False):
                 state["status_alert"] = f"Error stopped batch — saved {len(extracted_records)} rows."
     finally:
         watchdog_stop_event.set()
+        # v2.1.0 Session-Kick / Stop Safety: immediately commit confirmed checked IDs & release any remaining unchecked IDs in active lease!
+        if active_lease_id or chunk_confirmed_ids:
+            rel_out = _s1_release_chunk_lease(active_lease_id, chunk_confirmed_ids, session_code)
+            if isinstance(rel_out, dict) and rel_out.get("ok"):
+                add_log(
+                    f"🔓 Released remaining chunk lease & committed {len(chunk_confirmed_ids)} confirmed checked ID(s) "
+                    f"(Total intervals: {rel_out.get('interval_count', '?')})."
+                )
+            active_lease_id = ""
+            chunk_confirmed_ids = []
         final_batch_num = 0
         _hb_stop_event.set()
         final_date_str = datetime.now().strftime("%Y-%m-%d")
@@ -5332,6 +5685,10 @@ HTML_PAGE = """<!DOCTYPE html>
         <input type="number" id="recordCountInput" class="form-control" value="1000" min="1" max="5000">
       </div>
     </div>
+    <label style="display:flex;align-items:center;gap:8px;margin:2px 0 10px 2px;font-size:11.5px;color:var(--muted);cursor:pointer;user-select:none;">
+      <input type="checkbox" id="forceRecheckToggle" style="width:15px;height:15px;accent-color:#38bdf8;cursor:pointer;">
+      <span>🔄 <strong>Force Re-check</strong> <span style="color:var(--dim);">(re-scan IDs already in Global Checked Memory)</span></span>
+    </label>
     <button id="startBtn" class="btn btn-primary" onclick="startExtraction()">Start Extraction</button>
     <button id="stopBtn" class="btn btn-stop" style="display:none;" onclick="stopExtraction()">Stop Extraction &amp; Save Excel</button>
     <button id="copyGSheetsBtn" class="btn btn-sheets" onclick="copyForGoogleSheets('', this)">📋 Copy Rows (No Header)</button>
@@ -5366,6 +5723,7 @@ HTML_PAGE = """<!DOCTYPE html>
       <span id="pText">Ready to extract</span>
       <span class="progress-pct"><span id="mPct">0.0</span>%</span>
     </div>
+    <div id="checkedMemStrip" style="display:none;margin-bottom:6px;font-size:11px;color:#7dd3fc;"></div>
     <div class="progress-track" id="pTrack">
       <div class="progress-fill" id="pBar"></div>
     </div>
@@ -5939,6 +6297,24 @@ async function fetchStatus() {
       document.getElementById('pText').textContent = (!data.is_running && data.status_alert)
         ? data.status_alert
         : (p.total > 0 ? `${p.current} of ${p.total} IDs checked` : 'Ready to extract');
+      const cmEl = document.getElementById('checkedMemStrip');
+      if (cmEl) {
+        const skG = Number(p.skipped_global_checked || 0);
+        const leO = Number(p.leased_by_others || 0);
+        const chN = Number(p.chunk_num || 0);
+        const fRc = Boolean(p.force_recheck);
+        if (skG > 0 || leO > 0 || chN > 0 || fRc) {
+          const bits = [];
+          if (fRc) bits.push('🔄 Force Re-check ON');
+          else if (skG > 0) bits.push(`🧠 Global Checked Auto-Skipped: ${skG}`);
+          if (leO > 0) bits.push(`🤝 Other Laptops Leased: ${leO}`);
+          if (chN > 0) bits.push(`Chunk #${chN}`);
+          cmEl.textContent = bits.join(' · ');
+          cmEl.style.display = 'block';
+        } else {
+          cmEl.style.display = 'none';
+        }
+      }
       const frac = Math.max(0, Math.min(1, (Number(p.percent) || 0) / 100));
       document.getElementById('pBar').style.transform = `scaleX(${frac})`;
     }
@@ -6069,11 +6445,12 @@ async function startExtraction() {
     document.getElementById('startNumInput').focus();
     return;
   }
+  const forceRecheck = Boolean(document.getElementById('forceRecheckToggle')?.checked);
   document.getElementById('startBtn').disabled = true;
   const res = await fetch('/api/start', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ start_num: startNum, count: count || 1000 })
+    body: JSON.stringify({ start_num: startNum, count: count || 1000, force_recheck: forceRecheck })
   });
   const out = await res.json();
   if (out.ok) {
@@ -6356,14 +6733,15 @@ class RequestHandler(BaseHTTPRequestHandler):
                 return
             start_num = int(body.get("start_num", 0))
             count = int(body.get("count", 1))
+            force_recheck = bool(body.get("force_recheck", False))
             with state_lock:
                 if state["is_running"]:
                     self._send_json({"ok": False})
                     return
                 state["is_running"] = True
                 state["stop_requested"] = False
-            threading.Thread(target=extraction_worker, args=(start_num, count), daemon=True).start()
-            self._send_json({"ok": True})
+            threading.Thread(target=extraction_worker, args=(start_num, count, False, force_recheck), daemon=True).start()
+            self._send_json({"ok": True, "force_recheck": force_recheck})
         elif self.path == "/api/stop":
             with state_lock:
                 state["stop_requested"] = True
