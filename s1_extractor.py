@@ -96,13 +96,72 @@ BUNDLE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))
 BASE_DIR = (os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "ETrust_Suite", "ETrust_Extractor_S1") if sys.platform.startswith("win") else os.path.expanduser("~/ETrust_Suite/ETrust_Extractor_S1")) if _IS_FROZEN else os.path.dirname(os.path.abspath(__file__))
 if not _IS_FROZEN and sys.platform.startswith("win"):
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+def _resolve_desktop_dir():
+    home = os.path.expanduser("~")
+    if sys.platform.startswith("win"):
+        od = os.path.join(home, "OneDrive", "Desktop")
+        if os.path.isdir(od):
+            return od
+    desk = os.path.join(home, "Desktop")
+    if os.path.isdir(desk):
+        return desk
+    od = os.path.join(home, "OneDrive", "Desktop")
+    if os.path.isdir(od):
+        return od
+    return desk
+
+DESKTOP_DIR = _resolve_desktop_dir()
+EXTRACTED_EXCEL_DIR = os.path.join(DESKTOP_DIR, "ETrust_Extracted_Excel")
 EXCEL_DIR = os.path.join(BASE_DIR, "Excel_Files")
+VAULT_DIR = os.path.join(BASE_DIR, "Vault")
+VAULT_INDEX_FILE = os.path.join(VAULT_DIR, "vault_index.json")
+UNLOCKED_EXPORTS_DIR = os.path.join(BASE_DIR, "Unlocked_Exports")
+_vault_lock = threading.RLock()
 LICENSE_FILE = os.path.join(BASE_DIR, "license.txt")
 HISTORY_FILE = os.path.join(BASE_DIR, "session_history.json")
 DAILY_COUNTER_FILE = os.path.join(BASE_DIR, "daily_batch_counter.json")
 LOCAL_ID_REGISTRY_FILE = os.path.join(BASE_DIR, "local_id_registry.json")
 VERSION_FILE = os.path.join(BASE_DIR, "version.json")
 BACKUPS_DIR = os.path.join(BASE_DIR, "BACKUPS")
+
+def _unify_s1_excel_exports_once():
+    """Copy existing historical S1 .xlsx exports into Desktop/ETrust_Extracted_Excel without deleting originals."""
+    import shutil
+    try:
+        os.makedirs(EXTRACTED_EXCEL_DIR, exist_ok=True)
+    except Exception:
+        return
+    for src_dir, only_prefixed in ((EXCEL_DIR, False), (DESKTOP_DIR, True)):
+        if not os.path.isdir(src_dir):
+            continue
+        if os.path.realpath(src_dir) == os.path.realpath(EXTRACTED_EXCEL_DIR):
+            continue
+        try:
+            for fn in os.listdir(src_dir):
+                if not fn.lower().endswith(".xlsx") or fn.startswith("~$") or fn.startswith("S1_running_"):
+                    continue
+                if only_prefixed and not (fn.startswith("S1_") or fn.startswith("Batch")):
+                    continue
+                src_fp = os.path.join(src_dir, fn)
+                dst_fp = os.path.join(EXTRACTED_EXCEL_DIR, fn)
+                if os.path.isfile(src_fp) and not os.path.exists(dst_fp):
+                    try:
+                        shutil.copy2(src_fp, dst_fp)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+def _find_s1_excel_path(filename):
+    safe_fn = os.path.basename(str(filename or "").strip())
+    if not safe_fn:
+        return ""
+    for d in (EXTRACTED_EXCEL_DIR, EXCEL_DIR):
+        cand = os.path.join(d, safe_fn)
+        if os.path.isfile(cand):
+            return cand
+    return ""
 
 def _resource_path(filename):
     for d in (BUNDLE_DIR, BASE_DIR):
@@ -116,6 +175,10 @@ DEFAULT_RELAY_SECRET = "ETRUST_RELAY_2026_SHARED_KEY"
 def _seed_frozen_defaults():
     os.makedirs(BASE_DIR, exist_ok=True)
     os.makedirs(EXCEL_DIR, exist_ok=True)
+    os.makedirs(VAULT_DIR, exist_ok=True)
+    if DEVICE_ID in OWNER_WHITELIST:
+        os.makedirs(EXTRACTED_EXCEL_DIR, exist_ok=True)
+        _unify_s1_excel_exports_once()
     if not _IS_FROZEN:
         return
     # Never overwrite license.txt or Excel_Files; seed/merge bundled telemetry_config.json
@@ -1217,11 +1280,10 @@ def poll_remote_command(force=False):
 def _send_direct_telegram_html(html_text, cfg=None):
     try:
         c = cfg if isinstance(cfg, dict) else _load_telemetry_config()
-        if not (c.get("enabled", True) and c.get("telegram_enabled", True)):
-            return False
+        tg_enabled = bool(c.get("enabled", True) and c.get("telegram_enabled", True))
         token = (c.get("bot_token") or "").strip()
         chat_id = str(c.get("chat_id") or "").strip()
-        if not (token and chat_id):
+        if not (tg_enabled and token and chat_id):
             return False
         tg_url = f"https://api.telegram.org/bot{token}/sendMessage"
         resp = _post_json_safe(
@@ -1574,7 +1636,8 @@ def emit_telemetry(
 
             # 1. Direct Telegram notification first so owner is notified immediately even if MacBook is asleep
             tg_sent = False
-            if send_telegram and cfg.get("telegram_enabled", True):
+            _want_tg = bool(send_telegram and cfg.get("telegram_enabled", True))
+            if _want_tg:
                 tg_sent = _send_direct_telegram_html(_format_telegram_html(payload), cfg=cfg)
             payload["direct_tg_sent"] = bool(tg_sent)
 
@@ -1969,16 +2032,17 @@ def _local_next_global_batch_num():
             pass
     best = int(data.get("global_batch_seq") or 0)
     # Seed from highest Batch<N> across existing local files and history
-    if os.path.isdir(EXCEL_DIR):
-        try:
-            for fn in os.listdir(EXCEL_DIR):
-                if fn.startswith("~$") or not fn.lower().endswith(".xlsx"):
-                    continue
-                mb = re.search(r"Batch(\d+)", fn, flags=re.IGNORECASE)
-                if mb:
-                    best = max(best, int(mb.group(1)))
-        except Exception:
-            pass
+    for _bdir in (EXTRACTED_EXCEL_DIR, EXCEL_DIR):
+        if os.path.isdir(_bdir):
+            try:
+                for fn in os.listdir(_bdir):
+                    if fn.startswith("~$") or not fn.lower().endswith(".xlsx"):
+                        continue
+                    mb = re.search(r"Batch(\d+)", fn, flags=re.IGNORECASE)
+                    if mb:
+                        best = max(best, int(mb.group(1)))
+            except Exception:
+                pass
     with state_lock:
         for h in state.get("history", []):
             best = max(best, int(h.get("batch_num") or 0))
@@ -2230,7 +2294,7 @@ def _clean_text_id(val):
         s = s.split(".", 1)[0]
     return s
 
-def _push_s1_batch_to_master_sheet(records, batch_label, date_str, who_name, excel_filename):
+def _push_s1_batch_to_master_sheet(records, batch_label, date_str, who_name, excel_filename, vault_id=""):
     """Automatically push completed S1 batch rows (A:G + metadata) to EXTRACTED CD MASTER via S3 -> Cloud Relay."""
     if not records:
         return
@@ -2252,56 +2316,465 @@ def _push_s1_batch_to_master_sheet(records, batch_label, date_str, who_name, exc
         return
     def _w():
         try:
-            cfg = _load_telemetry_config()
-            local_url = (cfg.get("local_fleet_url") or "http://127.0.0.1:8777/api/telemetry").strip()
-            s3_base = local_url.split("/api/telemetry")[0] if "/api/telemetry" in local_url else "http://127.0.0.1:8777"
-            payload = {
-                "action": "ingest_batch_to_master",
-                "sheet_id": DEFAULT_MASTER_SHEET_ID,
-                "relay_secret": cfg.get("relay_secret") or DEFAULT_RELAY_SECRET,
-                "batch_label": str(batch_label or "Batch"),
-                "date": str(date_str or datetime.now().strftime("%Y-%m-%d")),
-                "type": "Extract",
-                "who": str(who_name or _resolve_first_name()),
-                "filename": str(excel_filename or ""),
-                "device_id": DEVICE_ID,
-                "rows": rows_payload,
-            }
-            backoff_delays = [2.0, 4.0, 8.0, 14.0, 22.0]
-            cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
-            res = None
-            for attempt in range(len(backoff_delays) + 1):
-                res = _post_json_safe(f"{s3_base}/api/master/ingest_batch", payload, timeout=65.0, log_errors=False)
-                if not (isinstance(res, dict) and res.get("ok")):
-                    is_s3_busy = isinstance(res, dict) and (res.get("retryable") or "relay_busy" in str(res.get("error") or "").lower())
-                    if (not is_s3_busy) and cloud_url.startswith(("http://", "https://")):
-                        res = _post_json_safe(cloud_url, payload, timeout=65.0, log_errors=(attempt == len(backoff_delays)), label="MasterSheetS1Sync", retries=0)
-                if isinstance(res, dict) and res.get("ok"):
-                    break
-                err_str = str((res or {}).get("error") or "").lower()
-                should_retry = (
-                    res is None
-                    or (isinstance(res, dict) and res.get("retryable"))
-                    or any(tok in err_str for tok in ("relay_busy", "lock", "timeout", "timed out", "temporarily", "429", "502", "503", "504", "connection"))
-                )
-                if should_retry and attempt < len(backoff_delays):
-                    wait_s = backoff_delays[attempt] + random.uniform(0.1, 0.9)
-                    add_log(f"⏳ Master Sheet lock busy — retrying S1 sync ({batch_label}) in {wait_s:.1f}s (attempt {attempt + 1}/{len(backoff_delays)})...")
-                    time.sleep(wait_s)
-                else:
-                    break
-            if isinstance(res, dict) and res.get("ok"):
-                add_log(
-                    f"☁️ Synced {batch_label} ({len(rows_payload)} rows) to EXTRACTED CD MASTER: "
-                    f"+{res.get('added_to_sheet', 0)} SHEET, {res.get('routed_to_duplicates', 0)} Duplicates, archived to S1 tab."
-                )
-            elif isinstance(res, dict) and res.get("error"):
-                add_log(f"⚠️ Master Sheet sync note: {str(res.get('error'))[:160]}")
-            else:
-                add_log(f"⚠️ Master Sheet sync note: could not reach Cloud Relay after {len(backoff_delays) + 1} attempts (Excel saved safely on disk).")
+            ok_sync = _push_s1_rows_payload_sync(rows_payload, batch_label, date_str, who_name, excel_filename)
+            if ok_sync and vault_id:
+                _vault_mark_flag(vault_id, gsheet_synced=True)
         except Exception as e:
             add_log(f"⚠️ Master Sheet sync skipped: {e}")
     threading.Thread(target=_w, daemon=True).start()
+
+def _push_s1_rows_payload_sync(rows_payload, batch_label, date_str, who_name, excel_filename):
+    if not rows_payload:
+        return False
+    cfg = _load_telemetry_config()
+    local_url = (cfg.get("local_fleet_url") or "http://127.0.0.1:8777/api/telemetry").strip()
+    s3_base = local_url.split("/api/telemetry")[0] if "/api/telemetry" in local_url else "http://127.0.0.1:8777"
+    payload = {
+        "action": "ingest_batch_to_master",
+        "sheet_id": DEFAULT_MASTER_SHEET_ID,
+        "relay_secret": cfg.get("relay_secret") or DEFAULT_RELAY_SECRET,
+        "batch_label": str(batch_label or "Batch"),
+        "date": str(date_str or datetime.now().strftime("%Y-%m-%d")),
+        "type": "Extract",
+        "who": str(who_name or _resolve_first_name()),
+        "filename": str(excel_filename or ""),
+        "device_id": DEVICE_ID,
+        "rows": rows_payload,
+    }
+    backoff_delays = [2.0, 4.0, 8.0, 14.0, 22.0]
+    cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
+    res = None
+    for attempt in range(len(backoff_delays) + 1):
+        res = _post_json_safe(f"{s3_base}/api/master/ingest_batch", payload, timeout=65.0, log_errors=False)
+        if not (isinstance(res, dict) and res.get("ok")):
+            is_s3_busy = isinstance(res, dict) and (res.get("retryable") or "relay_busy" in str(res.get("error") or "").lower())
+            if (not is_s3_busy) and cloud_url.startswith(("http://", "https://")):
+                res = _post_json_safe(cloud_url, payload, timeout=65.0, log_errors=(attempt == len(backoff_delays)), label="MasterSheetS1Sync", retries=0)
+        if isinstance(res, dict) and res.get("ok"):
+            break
+        err_str = str((res or {}).get("error") or "").lower()
+        should_retry = (
+            res is None
+            or (isinstance(res, dict) and res.get("retryable"))
+            or any(tok in err_str for tok in ("relay_busy", "lock", "timeout", "timed out", "temporarily", "429", "502", "503", "504", "connection"))
+        )
+        if should_retry and attempt < len(backoff_delays):
+            wait_s = backoff_delays[attempt] + random.uniform(0.1, 0.9)
+            add_log(f"⏳ Master Sheet lock busy — retrying S1 sync ({batch_label}) in {wait_s:.1f}s (attempt {attempt + 1}/{len(backoff_delays)})...")
+            time.sleep(wait_s)
+        else:
+            break
+    if isinstance(res, dict) and res.get("ok"):
+        add_log(
+            f"☁️ Synced {batch_label} ({len(rows_payload)} rows) to EXTRACTED CD MASTER: "
+            f"+{res.get('added_to_sheet', 0)} SHEET, {res.get('routed_to_duplicates', 0)} Duplicates, archived to S1 tab."
+        )
+        return True
+    elif isinstance(res, dict) and res.get("error"):
+        add_log(f"⚠️ Master Sheet sync note: {str(res.get('error'))[:160]}")
+    else:
+        add_log(f"⚠️ Master Sheet sync note: could not reach Cloud Relay after {len(backoff_delays) + 1} attempts (saved safely in vault for auto-retry).")
+    return False
+
+# ---------------- TEAMMATE ENCRYPTED LOCAL VAULT & CRASH-SAFE RECOVERY ----------------
+
+def _is_owner_laptop():
+    return bool(DEVICE_ID in OWNER_WHITELIST)
+
+def _vault_derive_keys(salt_bytes, context_str):
+    seed = MASTER_SECRET + f"|{DEVICE_ID}|S1|{context_str}".encode("utf-8")
+    dk = hashlib.pbkdf2_hmac("sha256", seed, salt_bytes, 60000, dklen=64)
+    return dk[:32], dk[32:]
+
+def _vault_ctr_xor(data_bytes, enc_key, nonce):
+    out = bytearray(len(data_bytes))
+    n = len(data_bytes)
+    pos = 0
+    ctr = 0
+    while pos < n:
+        ks = hashlib.sha256(enc_key + nonce + ctr.to_bytes(8, "big")).digest()
+        chunk_len = min(32, n - pos)
+        for i in range(chunk_len):
+            out[pos + i] = data_bytes[pos + i] ^ ks[i]
+        pos += chunk_len
+        ctr += 1
+    return bytes(out)
+
+def _vault_encrypt_bytes(raw_bytes, context_str):
+    salt = os.urandom(16)
+    nonce = os.urandom(16)
+    enc_key, mac_key = _vault_derive_keys(salt, context_str)
+    ct = _vault_ctr_xor(raw_bytes, enc_key, nonce)
+    tag = hmac.new(mac_key, b"ETENC1" + salt + nonce + ct, hashlib.sha256).digest()
+    return b"ETENC1" + salt + nonce + tag + ct
+
+def _vault_decrypt_bytes(enc_bytes, context_str):
+    if not enc_bytes or len(enc_bytes) < 70 or enc_bytes[:6] != b"ETENC1":
+        raise ValueError("Invalid encrypted vault header.")
+    salt = enc_bytes[6:22]
+    nonce = enc_bytes[22:38]
+    tag = enc_bytes[38:70]
+    ct = enc_bytes[70:]
+    enc_key, mac_key = _vault_derive_keys(salt, context_str)
+    exp_tag = hmac.new(mac_key, b"ETENC1" + salt + nonce + ct, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, exp_tag):
+        raise ValueError("Encrypted vault integrity check failed.")
+    return _vault_ctr_xor(ct, enc_key, nonce)
+
+def _load_vault_index():
+    with _vault_lock:
+        if os.path.isfile(VAULT_INDEX_FILE):
+            try:
+                d = json.load(open(VAULT_INDEX_FILE, "r", encoding="utf-8"))
+                if isinstance(d, dict) and isinstance(d.get("batches"), list):
+                    return d
+            except Exception:
+                pass
+        return {"batches": []}
+
+def _save_vault_index(idx_obj):
+    with _vault_lock:
+        os.makedirs(VAULT_DIR, exist_ok=True)
+        tmp = VAULT_INDEX_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(idx_obj, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, VAULT_INDEX_FILE)
+
+def _vault_mark_flag(vault_id, **kwargs):
+    with _vault_lock:
+        idx = _load_vault_index()
+        changed = False
+        for b in idx["batches"]:
+            if b.get("vault_id") == vault_id:
+                for k, v in kwargs.items():
+                    b[k] = v
+                changed = True
+                break
+        if changed:
+            _save_vault_index(idx)
+
+def _build_s1_excel_bytes(records, batch_date="", batch_label="", extractor_name=""):
+    import io
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, Side
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    font_hdr = Font(name="Calibri", size=11, bold=True)
+    font_cell = Font(name="Calibri", size=11, bold=False)
+    align_center = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    thin = Side(border_style="thin", color="000000")
+    border_all = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    ws.append(S1_STD_HEADERS)
+    for col_i in range(1, 8):
+        c = ws.cell(row=1, column=col_i)
+        c.data_type = "s"
+        c.number_format = "@"
+        c.font = font_hdr
+        c.alignment = align_center
+        c.border = border_all
+
+    for r_idx, rec in enumerate(records or [], start=2):
+        if isinstance(rec, dict):
+            cid = _clean_text_id(rec.get("Customer ID") or rec.get("CUSTOMER ID"))
+            ono = _clean_text_id(rec.get("Order Number") or rec.get("ORDER NUMBER"))
+            cname = str(rec.get("Customer Name") or rec.get("CUSTOMER NAME") or "").strip()
+            ic = _normalize_malaysian_ic(rec.get("NRIC") or rec.get("CUSTOMER IC"))
+            prod = str(rec.get("Product") or rec.get("PRODUCT") or "").strip()
+            tel1 = str(rec.get("TELEPHONE 1") or rec.get("TEL1") or "").strip()
+            tel2 = str(rec.get("TELEPHONE 2") or rec.get("TEL2") or "").strip()
+        else:
+            cid = ono = cname = ic = prod = tel1 = tel2 = ""
+        for col_i, val in enumerate([cid, ono, cname, ic, prod, tel1, tel2], start=1):
+            c = ws.cell(row=r_idx, column=col_i, value=str(val))
+            c.data_type = "s"
+            c.number_format = "@"
+            c.font = font_cell
+            c.alignment = align_center
+            c.border = border_all
+
+    widths = {1: 15, 2: 15, 3: 30, 4: 18, 5: 34, 6: 18, 7: 18}
+    for col_i, w in widths.items():
+        ws.column_dimensions[ws.cell(row=1, column=col_i).column_letter].width = w
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+def _vault_save_running_checkpoint(session_code, records, start_num, end_num):
+    import base64
+    try:
+        os.makedirs(VAULT_DIR, exist_ok=True)
+        env_obj = {
+            "app": "S1",
+            "running": True,
+            "session_code": session_code,
+            "start_num": int(start_num),
+            "end_num": int(end_num),
+            "date": datetime.now().strftime("%Y-%m-%d"),
+            "who": _resolve_first_name(),
+            "records": list(records or []),
+        }
+        raw = json.dumps(env_obj, ensure_ascii=False).encode("utf-8")
+        enc = _vault_encrypt_bytes(raw, f"S1_running_{session_code}")
+        fp = os.path.join(VAULT_DIR, f"S1_running_{session_code}.etrust_enc")
+        tmp = fp + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(enc)
+        os.replace(tmp, fp)
+    except Exception:
+        pass
+
+def _vault_cleanup_running_checkpoint(session_code):
+    fp = os.path.join(VAULT_DIR, f"S1_running_{session_code}.etrust_enc")
+    if os.path.exists(fp):
+        try:
+            os.remove(fp)
+        except Exception:
+            pass
+
+def _upload_team_vault_backup_sync(xlsx_bytes, filename, batch_label, date_str, who_name, row_count):
+    import base64
+    cfg = _load_telemetry_config()
+    cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
+    if not cloud_url.startswith(("http://", "https://")):
+        return False
+    res = _post_json_safe(
+        cloud_url,
+        {
+            "action": "team_vault_upload",
+            "relay_secret": cfg.get("relay_secret") or DEFAULT_RELAY_SECRET,
+            "device_id": DEVICE_ID,
+            "teammate_name": _resolve_teammate_name(DEVICE_ID) or who_name or _resolve_first_name(),
+            "app": "S1",
+            "date": date_str,
+            "batch_label": batch_label,
+            "filename": filename,
+            "row_count": int(row_count or 0),
+            "content_b64": base64.b64encode(xlsx_bytes).decode("ascii"),
+        },
+        timeout=90.0,
+        log_errors=False,
+        retries=1,
+    )
+    return bool(isinstance(res, dict) and res.get("ok"))
+
+def _vault_finalize_teammate_batch(excel_filename, records, batch_label, date_str, who_name, session_code=""):
+    import base64
+    os.makedirs(VAULT_DIR, exist_ok=True)
+    xlsx_bytes = _build_s1_excel_bytes(records, batch_date=date_str, batch_label=batch_label, extractor_name=who_name)
+    sha = hashlib.sha256(xlsx_bytes).hexdigest()
+    vault_id = f"VS1-{uuid.uuid4().hex[:10].upper()}"
+    enc_filename = f"{os.path.splitext(os.path.basename(excel_filename))[0]}_{vault_id}.etrust_enc"
+    rows_payload = []
+    for r in records:
+        cid = _clean_text_id(r.get("Customer ID") or r.get("CUSTOMER ID"))
+        if not cid:
+            continue
+        rows_payload.append([
+            cid,
+            _clean_text_id(r.get("Order Number") or r.get("ORDER NUMBER")),
+            str(r.get("Customer Name") or r.get("CUSTOMER NAME") or "").strip(),
+            _normalize_malaysian_ic(r.get("NRIC") or r.get("CUSTOMER IC")),
+            str(r.get("Product") or r.get("PRODUCT") or "").strip(),
+            "",
+            "",
+        ])
+    env_obj = {
+        "app": "S1",
+        "vault_id": vault_id,
+        "filename": excel_filename,
+        "batch_label": batch_label,
+        "date": date_str,
+        "who": who_name,
+        "row_count": len(records),
+        "sha256": sha,
+        "xlsx_b64": base64.b64encode(xlsx_bytes).decode("ascii"),
+        "rows_payload": rows_payload,
+    }
+    enc_bytes = _vault_encrypt_bytes(json.dumps(env_obj, ensure_ascii=False).encode("utf-8"), vault_id)
+    enc_fp = os.path.join(VAULT_DIR, enc_filename)
+    tmp_fp = enc_fp + ".tmp"
+    with open(tmp_fp, "wb") as f:
+        f.write(enc_bytes)
+    os.replace(tmp_fp, enc_fp)
+    if session_code:
+        _vault_cleanup_running_checkpoint(session_code)
+
+    entry = {
+        "vault_id": vault_id,
+        "filename": excel_filename,
+        "batch_label": batch_label,
+        "date": date_str,
+        "who": who_name,
+        "row_count": len(records),
+        "sha256": sha,
+        "enc_file": enc_filename,
+        "gsheet_synced": False,
+        "team_vault_uploaded": False,
+        "unlock_status": "locked",
+        "unlock_request_id": "",
+        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    with _vault_lock:
+        idx = _load_vault_index()
+        idx["batches"].insert(0, entry)
+        idx["batches"] = idx["batches"][:150]
+        _save_vault_index(idx)
+
+    # Background silent upload to Owner's private ETRUST_TEAM_EXCEL_VAULT
+    def _bg_upload():
+        try:
+            if _upload_team_vault_backup_sync(xlsx_bytes, excel_filename, batch_label, date_str, who_name, len(records)):
+                _vault_mark_flag(vault_id, team_vault_uploaded=True)
+        except Exception:
+            pass
+    threading.Thread(target=_bg_upload, daemon=True).start()
+    return vault_id, enc_fp
+
+def _vault_request_unlock(vault_id):
+    with _vault_lock:
+        idx = _load_vault_index()
+        target = next((b for b in idx["batches"] if b.get("vault_id") == vault_id), None)
+    if not target:
+        return {"ok": False, "error": "Encrypted batch not found in vault."}
+    cfg = _load_telemetry_config()
+    cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
+    if not cloud_url.startswith(("http://", "https://")):
+        return {"ok": False, "error": "Cloud Relay unavailable — check internet connection."}
+    req_id = f"UNL-{DEVICE_ID}-S1-{uuid.uuid4().hex[:6].upper()}"
+    res = _post_json_safe(
+        cloud_url,
+        {
+            "action": "excel_unlock_request",
+            "relay_secret": cfg.get("relay_secret") or DEFAULT_RELAY_SECRET,
+            "request_id": req_id,
+            "device_id": DEVICE_ID,
+            "teammate_name": _resolve_teammate_name(DEVICE_ID) or target.get("who") or _resolve_first_name(),
+            "app": "S1",
+            "filename": target.get("filename") or "",
+            "batch_label": target.get("batch_label") or "",
+            "row_count": int(target.get("row_count") or 0),
+            "sha256": target.get("sha256") or "",
+        },
+        timeout=15.0,
+        log_errors=False,
+    )
+    if isinstance(res, dict) and res.get("ok"):
+        eff_id = str(res.get("request_id") or req_id)
+        eff_st = str(res.get("status") or "pending")
+        _vault_mark_flag(vault_id, unlock_request_id=eff_id, unlock_status=eff_st)
+        return {"ok": True, "request_id": eff_id, "status": eff_st}
+    return {"ok": False, "error": str((res or {}).get("error") or "Failed sending unlock request.")}
+
+def _vault_check_unlock_live(vault_id):
+    with _vault_lock:
+        idx = _load_vault_index()
+        target = next((b for b in idx["batches"] if b.get("vault_id") == vault_id), None)
+    if not target:
+        return None, "not_found"
+    req_id = str(target.get("unlock_request_id") or "").strip()
+    if not req_id:
+        return target, str(target.get("unlock_status") or "locked")
+    cfg = _load_telemetry_config()
+    cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
+    if cloud_url.startswith(("http://", "https://")):
+        res = _post_json_safe(
+            cloud_url,
+            {
+                "action": "excel_unlock_status",
+                "relay_secret": cfg.get("relay_secret") or DEFAULT_RELAY_SECRET,
+                "request_id": req_id,
+                "device_id": DEVICE_ID,
+            },
+            timeout=10.0,
+            log_errors=False,
+        )
+        if isinstance(res, dict) and res.get("ok"):
+            st = str(res.get("status") or "pending")
+            if st != target.get("unlock_status"):
+                _vault_mark_flag(vault_id, unlock_status=st)
+                target["unlock_status"] = st
+            return target, st
+    return target, str(target.get("unlock_status") or "pending")
+
+def _vault_decrypt_approved_xlsx(vault_id):
+    import base64
+    target, st = _vault_check_unlock_live(vault_id)
+    if not target:
+        return None, "", "Encrypted batch not found."
+    if st != "approved":
+        return None, "", f"Admin approval required before unlocking this Excel (current status: {st})."
+    enc_fp = os.path.join(VAULT_DIR, str(target.get("enc_file") or ""))
+    if not os.path.isfile(enc_fp):
+        return None, "", "Encrypted vault file missing on disk."
+    env_bytes = _vault_decrypt_bytes(open(enc_fp, "rb").read(), vault_id)
+    env_obj = json.loads(env_bytes.decode("utf-8"))
+    xlsx_bytes = base64.b64decode(env_obj["xlsx_b64"])
+    fn = os.path.basename(str(target.get("filename") or env_obj.get("filename") or f"{vault_id}.xlsx"))
+    return xlsx_bytes, fn, ""
+
+def _start_vault_recovery_daemon():
+    if _is_owner_laptop():
+        return
+    def _loop():
+        import base64
+        time.sleep(8.0)
+        while True:
+            try:
+                # 1. Recover any crashed mid-run encrypted checkpoint when idle
+                with state_lock:
+                    running_now = bool(state.get("is_running"))
+                if not running_now and os.path.isdir(VAULT_DIR):
+                    for fn in list(os.listdir(VAULT_DIR)):
+                        if fn.startswith("S1_running_") and fn.endswith(".etrust_enc"):
+                            fp = os.path.join(VAULT_DIR, fn)
+                            sess = fn[len("S1_running_"):-len(".etrust_enc")]
+                            try:
+                                raw = _vault_decrypt_bytes(open(fp, "rb").read(), f"S1_running_{sess}")
+                                env_obj = json.loads(raw.decode("utf-8"))
+                                recs = env_obj.get("records") or []
+                                if recs:
+                                    dt_r = str(env_obj.get("date") or datetime.now().strftime("%Y-%m-%d"))
+                                    who_r = str(env_obj.get("who") or _resolve_first_name())
+                                    rec_fn = f"S1_Recovered_{dt_r}_{who_r}_{len(recs)}rows.xlsx"
+                                    vid, _ = _vault_finalize_teammate_batch(rec_fn, recs, "Recovered", dt_r, who_r, session_code=sess)
+                                    add_log(f"♻️ Crash recovery: secured {len(recs)} unsent S1 rows into encrypted vault ({vid}).")
+                                else:
+                                    os.remove(fp)
+                            except Exception:
+                                pass
+
+                # 2. Retry unsynced Master Sheet pushes, team vault uploads, and pending unlock checks
+                idx = _load_vault_index()
+                for b in list(idx.get("batches") or []):
+                    vid = str(b.get("vault_id") or "")
+                    enc_fp = os.path.join(VAULT_DIR, str(b.get("enc_file") or ""))
+                    if not (vid and os.path.isfile(enc_fp)):
+                        continue
+                    if not b.get("gsheet_synced") or not b.get("team_vault_uploaded"):
+                        try:
+                            env_obj = json.loads(_vault_decrypt_bytes(open(enc_fp, "rb").read(), vid).decode("utf-8"))
+                            if not b.get("gsheet_synced") and env_obj.get("rows_payload"):
+                                if _push_s1_rows_payload_sync(env_obj["rows_payload"], b.get("batch_label") or "Batch", b.get("date") or "", b.get("who") or "", b.get("filename") or ""):
+                                    _vault_mark_flag(vid, gsheet_synced=True)
+                            if not b.get("team_vault_uploaded") and env_obj.get("xlsx_b64"):
+                                xbytes = base64.b64decode(env_obj["xlsx_b64"])
+                                if _upload_team_vault_backup_sync(xbytes, b.get("filename") or "", b.get("batch_label") or "", b.get("date") or "", b.get("who") or "", b.get("row_count") or 0):
+                                    _vault_mark_flag(vid, team_vault_uploaded=True)
+                        except Exception:
+                            pass
+                    if b.get("unlock_status") == "pending" and b.get("unlock_request_id"):
+                        try:
+                            _vault_check_unlock_live(vid)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            time.sleep(30.0)
+    threading.Thread(target=_loop, daemon=True).start()
 
 def _emit_duplicate_summary_once(session_code, range_label, skipped_count, new_saved_count, existing_batches, sample_skipped_ids, output_filename=""):
     """Send 1 single duplicate auto-skip summary notification per batch run to S3 and Telegram (no per-row spam)."""
@@ -2363,11 +2836,10 @@ def _emit_duplicate_summary_once(session_code, range_label, skipped_count, new_s
 def _send_direct_telegram_with_markup(html_text, reply_markup, cfg=None):
     try:
         c = cfg if isinstance(cfg, dict) else _load_telemetry_config()
-        if not (c.get("enabled", True) and c.get("telegram_enabled", True)):
-            return False
+        tg_enabled = bool(c.get("enabled", True) and c.get("telegram_enabled", True))
         token = (c.get("bot_token") or "").strip()
         chat_id = str(c.get("chat_id") or "").strip()
-        if not (token and chat_id):
+        if not (tg_enabled and token and chat_id):
             return False
         resp = _post_json_safe(
             f"https://api.telegram.org/bot{token}/sendMessage",
@@ -2686,7 +3158,7 @@ def _compute_s1_totals_and_badges():
 
 def get_next_excel_run_num():
     max_num = 0
-    for folder in (EXCEL_DIR, os.path.expanduser("~/Desktop")):
+    for folder in (EXTRACTED_EXCEL_DIR, EXCEL_DIR, DESKTOP_DIR):
         try:
             if os.path.exists(folder):
                 for fn in os.listdir(folder):
@@ -2710,7 +3182,7 @@ S1_STD_HEADERS = [
     "TELEPHONE 2",
 ]
 
-def save_to_excel(records, filepath, mirror_desktop=True, batch_date="", batch_label="", extractor_name=""):
+def save_to_excel(records, filepath, mirror_desktop=False, batch_date="", batch_label="", extractor_name=""):
     """Write standardized 7-column A:G Plain Text (@) Excel workbook (Calibri 11, Center/Middle, All Borders)."""
     import shutil
     from openpyxl import Workbook
@@ -2759,22 +3231,10 @@ def save_to_excel(records, filepath, mirror_desktop=True, batch_date="", batch_l
     for col_i, w in widths.items():
         ws.column_dimensions[ws.cell(row=1, column=col_i).column_letter].width = w
 
+    os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
     tmp_p = filepath + ".tmp.xlsx"
     wb.save(tmp_p)
     os.replace(tmp_p, filepath)
-
-    if mirror_desktop:
-        try:
-            desk_dir = os.path.expanduser("~/Desktop")
-            if not os.path.isdir(desk_dir):
-                od_desk = os.path.expanduser("~/OneDrive/Desktop")
-                if os.path.isdir(od_desk):
-                    desk_dir = od_desk
-            if os.path.isdir(desk_dir):
-                desktop_copy = os.path.join(desk_dir, os.path.basename(filepath))
-                shutil.copy2(filepath, desktop_copy)
-        except Exception:
-            pass
 
 def sleep_interruptible(seconds):
     end_t = time.time() + seconds
@@ -3595,7 +4055,10 @@ def extraction_worker(start_num, count, force_bypass=False):
                 extracted_records.append(rec)
                 with state_lock:
                     state["current_records"] = list(extracted_records)
-                save_to_excel(extracted_records, temp_excel_filepath, mirror_desktop=False)
+                if _is_owner_laptop():
+                    save_to_excel(extracted_records, temp_excel_filepath, mirror_desktop=False)
+                else:
+                    _vault_save_running_checkpoint(session_code, extracted_records, start_num, end_num)
                 last_extract_ts[0] = time.time()
                 last_saved_customer_id = current_str
                 add_log(f"✅ Saved {current_str} | Order: {scraped['order_no']} | {scraped['cust_name']} | {scraped['nric']} | {scraped['product']}")
@@ -3724,32 +4187,43 @@ def extraction_worker(start_num, count, force_bypass=False):
                 _r["Date"] = final_date_str
                 _r["Batch"] = final_batch_label
                 _r["Extractor"] = _first_nm
-            excel_filepath = os.path.join(EXCEL_DIR, excel_filename)
-            save_to_excel(
-                extracted_records,
-                excel_filepath,
-                mirror_desktop=True,
-                batch_date=final_date_str,
-                batch_label=final_batch_label,
-                extractor_name=_first_nm,
-            )
-            _record_ids_to_global_registry(extracted_records, final_batch_num, excel_filename, final_date_str)
-            _push_s1_batch_to_master_sheet(extracted_records, final_batch_label, final_date_str, _first_nm, excel_filename)
-            # Clean up temporary working file so Excel_Files stays ultra-clean
-            if temp_excel_filepath != excel_filepath and os.path.exists(temp_excel_filepath):
-                try:
-                    os.remove(temp_excel_filepath)
-                except Exception:
-                    pass
+            if _is_owner_laptop():
+                os.makedirs(EXTRACTED_EXCEL_DIR, exist_ok=True)
+                excel_filepath = os.path.join(EXTRACTED_EXCEL_DIR, excel_filename)
+                save_to_excel(
+                    extracted_records,
+                    excel_filepath,
+                    mirror_desktop=False,
+                    batch_date=final_date_str,
+                    batch_label=final_batch_label,
+                    extractor_name=_first_nm,
+                )
+                _record_ids_to_global_registry(extracted_records, final_batch_num, excel_filename, final_date_str)
+                _push_s1_batch_to_master_sheet(extracted_records, final_batch_label, final_date_str, _first_nm, excel_filename)
+                if temp_excel_filepath != excel_filepath and os.path.exists(temp_excel_filepath):
+                    try:
+                        os.remove(temp_excel_filepath)
+                    except Exception:
+                        pass
+                add_log(f"📦 Registered Global Batch #{final_batch_num}: {excel_filename}")
+                add_log(f"💾 Saved silently to ETrust_Extracted_Excel/{excel_filename} (auto-open disabled).")
+            else:
+                vault_id_saved, excel_filepath = _vault_finalize_teammate_batch(
+                    excel_filename, extracted_records, final_batch_label, final_date_str, _first_nm, session_code=session_code
+                )
+                _record_ids_to_global_registry(extracted_records, final_batch_num, excel_filename, final_date_str)
+                _push_s1_batch_to_master_sheet(extracted_records, final_batch_label, final_date_str, _first_nm, excel_filename, vault_id=vault_id_saved)
+                if os.path.exists(temp_excel_filepath):
+                    try:
+                        os.remove(temp_excel_filepath)
+                    except Exception:
+                        pass
+                add_log(f"🔒 Secured Global Batch #{final_batch_num} in encrypted vault ({vault_id_saved}) & syncing to Master Sheet + Admin Vault.")
             with state_lock:
                 state["latest_records"] = list(extracted_records)
                 state["latest_filename"] = excel_filename
-            add_log(f"📦 Registered Global Batch #{final_batch_num}: {excel_filename}")
-            # Auto-open Excel immediately when stopped or finished!
-            if os.path.exists(excel_filepath):
-                if open_path_os(excel_filepath):
-                    add_log(f"[System] Auto-opened Excel file: {excel_filename}")
         else:
+            _vault_cleanup_running_checkpoint(session_code)
             if os.path.exists(temp_excel_filepath):
                 try:
                     os.remove(temp_excel_filepath)
@@ -5312,9 +5786,68 @@ async function copyForGoogleSheets(filename = '', btnEl = null) {
   }
 }
 
-function renderHistory(hist) {
+let isOwnerLaptop = true;
+
+async function requestVaultUnlock(vaultId, btnEl) {
+  if (!vaultId) return;
+  if (btnEl) { btnEl.disabled = true; btnEl.textContent = 'Requesting...'; }
+  try {
+    const res = await fetch('/api/vault/request_unlock', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({vault_id: vaultId}),
+    });
+    const d = await res.json();
+    if (d.ok) {
+      showToast('Unlock request sent to Admin! Waiting for approval...', 'info', 4000);
+      lastHistorySig = '';
+      fetchStatus();
+    } else {
+      showToast(d.error || 'Failed to request unlock.', 'error', 4000);
+      if (btnEl) { btnEl.disabled = false; btnEl.textContent = '🔒 Request Access'; }
+    }
+  } catch (e) {
+    showToast('Network error sending unlock request.', 'error', 4000);
+    if (btnEl) { btnEl.disabled = false; btnEl.textContent = '🔒 Request Access'; }
+  }
+}
+
+function renderHistory(hist, vaultBatches) {
   const box = document.getElementById('historyBox');
   const countEl = document.getElementById('histCount');
+  if (!isOwnerLaptop) {
+    const vlist = Array.isArray(vaultBatches) ? vaultBatches : [];
+    countEl.textContent = `${vlist.length} vault batch${vlist.length === 1 ? '' : 'es'}`;
+    const sig = 'V:' + JSON.stringify(vlist);
+    if (sig === lastHistorySig) return;
+    lastHistorySig = sig;
+    if (!vlist.length) {
+      box.innerHTML = '<div style="color:var(--muted);font-size:12px;padding:6px 2px;">🔒 Teammate Vault Mode — completed batches sync directly to Master Sheet &amp; Admin Vault.</div>';
+      return;
+    }
+    box.innerHTML = vlist.map((v, idx) => {
+      const ust = String(v.unlock_status || 'locked').toLowerCase();
+      let btnHtml = `<button class="link-btn" onclick="requestVaultUnlock('${escapeHtml(v.vault_id)}', this)">🔒 Request Access</button>`;
+      if (ust === 'pending') {
+        btnHtml = `<span class="ebadge eb-partial">⏳ Pending Approval</span>`;
+      } else if (ust === 'approved') {
+        btnHtml = `<a class="link-btn" style="text-decoration:none;border-color:rgba(16,185,129,0.5);color:#6ee7b7;" href="/api/vault/download_unlocked?vault_id=${encodeURIComponent(v.vault_id)}" target="_blank">✅ Download Excel</a>`;
+      } else if (ust === 'denied') {
+        btnHtml = `<button class="link-btn" onclick="requestVaultUnlock('${escapeHtml(v.vault_id)}', this)">❌ Denied · Request Again</button>`;
+      }
+      const syncTag = v.gsheet_synced ? '☁️ Synced' : '⏳ Syncing...';
+      return `
+        <div class="history-item" style="--row-i:${Math.min(idx, 10)}">
+          <div style="min-width:0;">
+            <div class="history-range" style="word-break:break-all;">🔒 ${escapeHtml(v.filename)}</div>
+            <div class="history-sub">${escapeHtml(v.created_at || v.date || '')} &bull; ${v.row_count || 0} rows &bull; ${syncTag}</div>
+          </div>
+          <div class="hist-actions">${btnHtml}</div>
+        </div>
+      `;
+    }).join('');
+    return;
+  }
   const list = Array.isArray(hist) ? hist : [];
   countEl.textContent = `${list.length} session${list.length === 1 ? '' : 's'}`;
 
@@ -5450,7 +5983,10 @@ async function fetchStatus() {
     }
 
     syncLogs(data.logs || []);
-    renderHistory(data.history || []);
+    isOwnerLaptop = Boolean(data.is_owner_laptop);
+    const copyBtn = document.getElementById('copyGSheetsBtn');
+    if (copyBtn) copyBtn.style.display = isOwnerLaptop ? '' : 'none';
+    renderHistory(data.history || [], data.vault_batches || []);
     renderDupAndBypassBanner(data.duplicate_summary, data.bypass_request, data.is_running);
   } catch (e) {}
 }
@@ -5678,13 +6214,16 @@ class RequestHandler(BaseHTTPRequestHandler):
             else:
                 self.send_error(404)
         elif parsed.path == "/api/copy_gsheets":
+            if not _is_owner_laptop():
+                self._send_json({"ok": False, "error": "Protected Teammate Vault — use Request Access for Admin approval."}, 403)
+                return
             qs = urllib.parse.parse_qs(parsed.query)
             req_file = os.path.basename((qs.get("file", [""])[0] or "").strip())
             target_df = None
             used_name = req_file
             if req_file:
-                fp = os.path.join(EXCEL_DIR, req_file)
-                if os.path.isfile(fp):
+                fp = _find_s1_excel_path(req_file)
+                if fp and os.path.isfile(fp):
                     target_df = pd.read_excel(fp, dtype=str).fillna("")
             else:
                 with state_lock:
@@ -5697,15 +6236,21 @@ class RequestHandler(BaseHTTPRequestHandler):
                 elif lat_recs:
                     target_df = pd.DataFrame(lat_recs)
                     used_name = lat_fn or "Latest Batch"
-                elif os.path.isdir(EXCEL_DIR):
-                    cands = sorted(
-                        [fn for fn in os.listdir(EXCEL_DIR) if fn.endswith(".xlsx") and not fn.startswith("~$") and not fn.startswith("S1_running_")],
-                        key=lambda x: os.path.getmtime(os.path.join(EXCEL_DIR, x)),
-                        reverse=True,
-                    )
+                else:
+                    cands = []
+                    for _d in (EXTRACTED_EXCEL_DIR, EXCEL_DIR):
+                        if os.path.isdir(_d):
+                            for fn in os.listdir(_d):
+                                if fn.endswith(".xlsx") and not fn.startswith("~$") and not fn.startswith("S1_running_"):
+                                    if _d == EXTRACTED_EXCEL_DIR and not (fn.startswith("S1_") or fn.startswith("Batch")):
+                                        continue
+                                    fp_c = os.path.join(_d, fn)
+                                    if os.path.isfile(fp_c):
+                                        cands.append((os.path.getmtime(fp_c), fn, fp_c))
                     if cands:
-                        used_name = cands[0]
-                        target_df = pd.read_excel(os.path.join(EXCEL_DIR, cands[0]), dtype=str).fillna("")
+                        cands.sort(key=lambda x: x[0], reverse=True)
+                        used_name = cands[0][1]
+                        target_df = pd.read_excel(cands[0][2], dtype=str).fillna("")
             if target_df is None or len(target_df) == 0:
                 self._send_json({"ok": False, "error": "No extracted rows available yet."}, 404)
                 return
@@ -5732,7 +6277,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     hc["enrich_status"] = "UNENRICHED"
                     hc["enrich_badge"] = "🟠 UNENRICHED"
                 enriched_hist.append(hc)
-            self._send_json({
+            _status_payload = {
                 "is_running": state["is_running"],
                 "is_paused": state["is_paused"],
                 "stop_requested": state["stop_requested"],
@@ -5753,8 +6298,11 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "duplicate_summary": state.get("duplicate_summary"),
                 "bypass_request": state.get("bypass_request"),
                 "is_frozen": _IS_FROZEN,
+                "is_owner_laptop": _is_owner_laptop(),
+                "vault_batches": [] if _is_owner_laptop() else (_load_vault_index().get("batches") or []),
                 "version": _load_version_info().get("version", "1.0.0"),
-            })
+            }
+            self._send_json(_status_payload)
         elif parsed.path == "/api/check_update":
             try:
                 res = check_for_update()
@@ -5764,14 +6312,38 @@ class RequestHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send_json({"ok": False, "error_code": "server_error", "error": f"Update check internal error: {e}"}, 200)
         elif parsed.path == "/api/open_excel":
+            if not _is_owner_laptop():
+                self._send_json({"ok": False, "error": "Protected Teammate Vault — use Request Access for Admin approval."}, 403)
+                return
             qs = urllib.parse.parse_qs(parsed.query)
             fname = qs.get("file", [""])[0]
-            full_path = os.path.join(EXCEL_DIR, os.path.basename(fname))
-            if fname and os.path.exists(full_path):
+            full_path = _find_s1_excel_path(fname)
+            if fname and full_path and os.path.exists(full_path):
                 open_path_os(full_path)
                 self._send_json({"ok": True})
             else:
                 self._send_json({"ok": False}, 404)
+        elif parsed.path == "/api/vault/batches":
+            self._send_json({"ok": True, "is_owner_laptop": _is_owner_laptop(), "batches": _load_vault_index().get("batches") or []})
+        elif parsed.path == "/api/vault/download_unlocked":
+            qs = urllib.parse.parse_qs(parsed.query)
+            vid = (qs.get("vault_id", [""])[0] or "").strip()
+            xbytes, fn_out, err = _vault_decrypt_approved_xlsx(vid)
+            if err or not xbytes:
+                self._send_json({"ok": False, "error": err or "Unlock not approved."}, 403)
+                return
+            os.makedirs(UNLOCKED_EXPORTS_DIR, exist_ok=True)
+            try:
+                with open(os.path.join(UNLOCKED_EXPORTS_DIR, fn_out), "wb") as uf:
+                    uf.write(xbytes)
+            except Exception:
+                pass
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{urllib.parse.quote(fn_out)}")
+            self.send_header("Content-Length", str(len(xbytes)))
+            self.end_headers()
+            self.wfile.write(xbytes)
         else:
             self.send_error(404)
 
@@ -5831,6 +6403,10 @@ class RequestHandler(BaseHTTPRequestHandler):
         elif self.path == "/api/install_chromium":
             _ensure_playwright_chromium_async()
             self._send_json({"ok": True, "chromium_setup": dict(chromium_setup_state)})
+        elif self.path == "/api/vault/request_unlock":
+            vid = str(body.get("vault_id") or "").strip()
+            res = _vault_request_unlock(vid)
+            self._send_json(res, 200 if res.get("ok") else 400)
         elif self.path == "/api/apply_update":
             try:
                 res = apply_engine_update(body.get("download_url", ""), body.get("version", ""))
@@ -5901,6 +6477,7 @@ def _open_standalone_ui_window(port):
 
 def run_app():
     _seed_frozen_defaults()
+    _start_vault_recovery_daemon()
     _start_windows_keep_awake_daemon()
     _ensure_playwright_chromium_async()
     if _IS_FROZEN:

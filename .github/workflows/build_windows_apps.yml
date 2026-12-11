@@ -45,7 +45,7 @@ jobs:
           m = json.load(open('manifest.json', encoding='utf-8'))
           ver = str(m.get('version') or '1.3.0').strip().lstrip('vV')
           notes = str(m.get('notes') or f'E-Trust Suite v{ver}').strip()
-          forbidden = ['OWNER_REMOTE_CONTROL', 'perform_owner_auto_login', '/api/remote_start', '/api/remote_otp', 'sendDocument', '--headless=new', 's2_enrich_recent_arief', '560C9A60', 'ABC RED LAPTOP', '_OWNER_LAPTOP_LABELS']
+          forbidden = ['OWNER_REMOTE_CONTROL', 'perform_owner_auto_login', '/api/remote_start', '/api/remote_otp', 'sendDocument', '--headless=new', 's2_enrich_recent_arief', '560C9A60', '21FEEC16', 'ABC RED LAPTOP', '_OWNER_LAPTOP_LABELS', 'red_laptop_tg_config.json', 'RED_LAPTOP_BOT_TOKEN', 'OWNER_VAULT_DL_SECRET', 'update_abc_red_laptop.py', '@abc_redlaptop_bot']
           for fn in ('s1_extractor.py', 's2_enricher.py'):
               src = open(fn, encoding='utf-8').read()
               assert 'OWNER_WHITELIST = set()' in src, f'OWNER_WHITELIST not stripped in {fn}'
@@ -96,18 +96,15 @@ jobs:
               os.makedirs(ddir, exist_ok=True)
               open(os.path.join(ddir, 'version.json'), 'wb').write(ver_bytes)
               tc_obj = json.load(open('assets/telemetry_config.json', encoding='utf-8')) if os.path.isfile('assets/telemetry_config.json') else {}
-              sec_tok = (os.environ.get('ETRUST_BOT_TOKEN') or '').strip()
-              sec_cid = (os.environ.get('ETRUST_CHAT_ID') or '').strip()
               sec_wh = (os.environ.get('ETRUST_CLOUD_WEBHOOK_URL') or '').strip()
               sec_rs = (os.environ.get('ETRUST_RELAY_SECRET') or '').strip()
               if sec_wh:
                   tc_obj['cloud_webhook_url'] = sec_wh
               if sec_rs:
                   tc_obj['relay_secret'] = sec_rs
-              if sec_tok and sec_cid:
-                  tc_obj['bot_token'] = sec_tok
-                  tc_obj['chat_id'] = sec_cid
-                  tc_obj['telegram_enabled'] = True
+              tc_obj['bot_token'] = ''
+              tc_obj['chat_id'] = ''
+              tc_obj['telegram_enabled'] = False
               tc_obj['enabled'] = True
               open(os.path.join(ddir, 'telemetry_config.json'), 'w', encoding='utf-8').write(json.dumps(tc_obj, indent=2, ensure_ascii=False) + '\n')
               for af in extra_assets:
