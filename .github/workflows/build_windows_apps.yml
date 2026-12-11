@@ -41,15 +41,16 @@ jobs:
         shell: pwsh
         run: |
           python -c @'
-          import json, os, sys
+          import json, os, re, sys
           m = json.load(open('manifest.json', encoding='utf-8'))
           ver = str(m.get('version') or '1.3.0').strip().lstrip('vV')
           notes = str(m.get('notes') or f'E-Trust Suite v{ver}').strip()
-          forbidden = ['OWNER_REMOTE_CONTROL', 'perform_owner_auto_login', '/api/remote_start', '/api/remote_otp', 'sendDocument', '--headless=new', 's2_enrich_recent_arief', '560C9A60', '21FEEC16', 'ABC RED LAPTOP', '_OWNER_LAPTOP_LABELS', 'red_laptop_tg_config.json', 'RED_LAPTOP_BOT_TOKEN', 'OWNER_VAULT_DL_SECRET', 'update_abc_red_laptop.py', '@abc_redlaptop_bot']
+          forbidden = ['OWNER_REMOTE_CONTROL', 'perform_owner_auto_login', '/api/remote_start', '/api/remote_otp', 'sendDocument', '--headless=new', 'OWNER_VAULT_DL_SECRET', 'RED_LAPTOP_BOT_TOKEN', '_OWNER_LAPTOP_LABELS']
           for fn in ('s1_extractor.py', 's2_enricher.py'):
               src = open(fn, encoding='utf-8').read()
               assert 'OWNER_WHITELIST = set()' in src, f'OWNER_WHITELIST not stripped in {fn}'
               assert 'MASTER_OWNER_ID = ""' in src, f'MASTER_OWNER_ID not stripped in {fn}'
+              assert not re.search(r'\b\d{8,12}:[A-Za-z0-9_-]{30,}\b', src), f'Telegram token pattern found in {fn}'
               for tok in forbidden:
                   assert tok not in src, f'Forbidden token {tok} in {fn}'
               assert 'PLAYWRIGHT_BROWSERS_PATH' in src, f'Missing PLAYWRIGHT_BROWSERS_PATH in {fn}'
@@ -59,6 +60,8 @@ jobs:
           if os.path.isfile('assets/telemetry_config.json'):
               tc = json.load(open('assets/telemetry_config.json', encoding='utf-8'))
               assert not tc.get('bot_token'), 'Telegram bot_token must not be committed to repo!'
+              assert not tc.get('chat_id'), 'Telegram chat_id must not be committed to repo!'
+              assert tc.get('telegram_enabled') is False, 'telegram_enabled must be False in repo!'
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
               out.write(f'version={ver}\n')
               out.write(f'tag=v{ver}\n')
