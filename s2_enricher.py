@@ -2425,12 +2425,36 @@ def fetch_cloud_s2_summary():
             "action": "s2_cloud_summary",
             "relay_secret": cfg.get("relay_secret") or DEFAULT_RELAY_SECRET,
             "device_id": DEVICE_ID,
+            "hwid": DEVICE_ID,
             "sheet_id": DEFAULT_MASTER_SHEET_ID,
         },
         timeout=25.0,
         log_errors=False,
     )
     if isinstance(res, dict) and res.get("ok"):
+        if not _is_owner_laptop():
+            # Defense-in-depth client scoping (server already enforces fail-closed HWID lock)
+            my_id = str(DEVICE_ID or "").strip().upper()
+            own_batches = []
+            for b in (res.get("batches") or []):
+                if not isinstance(b, dict):
+                    continue
+                b_own = str(b.get("owner_device_id") or "").strip().upper()
+                if b_own and b_own != my_id:
+                    continue
+                b_clean = dict(b)
+                b_clean["teammate_name"] = ""
+                b_clean["claimed_by_others"] = 0
+                own_batches.append(b_clean)
+            res = dict(res)
+            res["is_owner"] = False
+            res["scope"] = "self_only"
+            res["teammates"] = []
+            res["active_claimed_by_others"] = 0
+            res["batches"] = own_batches
+            res["batches_with_unenriched"] = sum(1 for b in own_batches if int(b.get("unenriched_rows") or 0) > 0)
+            res["total_unenriched_rows"] = sum(int(b.get("unenriched_rows") or 0) for b in own_batches)
+            res["today_unenriched_rows"] = sum(int(b.get("unenriched_rows") or 0) for b in own_batches if b.get("is_today"))
         return res
     return {"ok": False, "error": str((res or {}).get("error") or "Could not fetch Master Sheet unenriched pool.")}
 
@@ -2439,11 +2463,15 @@ def claim_and_queue_cloud_s2(batch_keys=None, teammate_name="", today_only=False
     cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
     if not cloud_url.startswith(("http://", "https://")):
         return {"ok": False, "error": "Cloud Relay URL not configured."}
+    is_own_lap = _is_owner_laptop()
+    if not is_own_lap:
+        teammate_name = ""
     dev_lbl = _resolve_teammate_name(DEVICE_ID) or _resolve_first_name() or DEVICE_ID
     payload = {
         "action": "s2_cloud_claim",
         "relay_secret": cfg.get("relay_secret") or DEFAULT_RELAY_SECRET,
         "device_id": DEVICE_ID,
+        "hwid": DEVICE_ID,
         "device_label": dev_lbl,
         "sheet_id": DEFAULT_MASTER_SHEET_ID,
         "today_only": bool(today_only),
@@ -2452,7 +2480,7 @@ def claim_and_queue_cloud_s2(batch_keys=None, teammate_name="", today_only=False
     }
     if batch_keys:
         payload["batch_keys"] = list(batch_keys)
-    if teammate_name:
+    if is_own_lap and teammate_name:
         payload["teammate_name"] = str(teammate_name).strip()
 
     res = _post_json_safe(cloud_url, payload, timeout=35.0, log_errors=False, retries=1)
@@ -2461,11 +2489,15 @@ def claim_and_queue_cloud_s2(batch_keys=None, teammate_name="", today_only=False
 
     rows = res.get("rows") or []
     if not rows:
-        skipped = int(res.get("skipped_already_claimed") or 0)
+        skipped = int(res.get("skipped_already_claimed") or 0) if is_own_lap else 0
         msg = (
             f"All matching unenriched rows ({skipped}) are currently claimed by another laptop."
             if skipped > 0
-            else "No unenriched rows remaining for that selection on EXTRACTED CD MASTER."
+            else (
+                "No unenriched rows remaining for that selection on EXTRACTED CD MASTER."
+                if is_own_lap
+                else "No unenriched S1 rows of yours remaining for that selection."
+            )
         )
         return {"ok": False, "error": msg, "skipped_already_claimed": skipped}
 
@@ -2490,16 +2522,22 @@ def claim_and_queue_cloud_s2(batch_keys=None, teammate_name="", today_only=False
             "",
             str(r.get("date") or datetime.now().strftime("%Y-%m-%d")).strip(),
             bl,
-            str(r.get("teammate_name") or dev_lbl).strip(),
+            str(r.get("teammate_name") or dev_lbl).strip() if is_own_lap else dev_lbl,
         ])
 
     df_cloud = pd.DataFrame(data_rows, columns=cols10)
-    if teammate_name:
-        q_lbl = f"Cloud S2 ({teammate_name} · {len(df_cloud)} rows)"
-    elif batch_labels_seen and len(batch_labels_seen) <= 3:
-        q_lbl = f"Cloud S2 ({'+'.join(batch_labels_seen)} · {len(df_cloud)} rows)"
+    if is_own_lap:
+        if teammate_name:
+            q_lbl = f"Cloud S2 ({teammate_name} · {len(df_cloud)} rows)"
+        elif batch_labels_seen and len(batch_labels_seen) <= 3:
+            q_lbl = f"Cloud S2 ({'+'.join(batch_labels_seen)} · {len(df_cloud)} rows)"
+        else:
+            q_lbl = f"Cloud S2 Master Pool ({len(df_cloud)} rows across {len(batch_labels_seen) or 1} batches)"
     else:
-        q_lbl = f"Cloud S2 Master Pool ({len(df_cloud)} rows across {len(batch_labels_seen) or 1} batches)"
+        if batch_labels_seen and len(batch_labels_seen) <= 3:
+            q_lbl = f"My S1 Batch ({'+'.join(batch_labels_seen)} · {len(df_cloud)} rows)"
+        else:
+            q_lbl = f"My S1 Unenriched ({len(df_cloud)} rows across {len(batch_labels_seen) or 1} batches)"
 
     pseudo_srcs = [f"S1_{bl}_{datetime.now().strftime('%Y-%m-%d')}_{re.sub(r'[^A-Za-z0-9]', '', str(teammate_name or dev_lbl)) or 'Team'}_{len(df_cloud)}rows.xlsx" for bl in (batch_labels_seen[:6] or ["Cloud"])]
     exp_out = build_s2_output_filename(pseudo_srcs, len(df_cloud), len(df_cloud))
@@ -2544,6 +2582,7 @@ def release_cloud_s2_claims(cids=None):
                         "action": "s2_cloud_release",
                         "relay_secret": cfg.get("relay_secret") or DEFAULT_RELAY_SECRET,
                         "device_id": DEVICE_ID,
+                        "hwid": DEVICE_ID,
                         "cids": held,
                     },
                     timeout=15.0,
@@ -5908,24 +5947,24 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
     <div class="s1-handoff" id="cloudS2Panel" style="margin-bottom:12px;border-color:rgba(56,189,248,0.35);background:rgba(12,35,52,0.52);">
       <div class="s1-handoff-head">
-        <span class="s1-handoff-title">☁️ Shared Master Sheet Pool <span class="s1-count-pill" id="cloudS2Pill">Loading...</span></span>
+        <span class="s1-handoff-title"><span id="cloudS2TitleText">☁️ My S1 Batches (Master Sheet)</span> <span class="s1-count-pill" id="cloudS2Pill">Loading...</span></span>
         <div style="display:flex;gap:5px;flex-wrap:wrap;">
           <button class="s1-refresh-btn" id="cloudOlderToggleBtn" onclick="toggleCloudOlderDays()">📂 Show Older Days</button>
           <button class="s1-refresh-btn" onclick="refreshCloudS2Pool(true)">Refresh</button>
         </div>
       </div>
       <div style="display:flex;gap:6px;margin-bottom:8px;align-items:center;flex-wrap:wrap;">
-        <select id="cloudTmFilter" onchange="renderCloudS2Checklist()" style="flex:1;min-width:130px;padding:6px 8px;border-radius:8px;border:1px solid rgba(148,163,184,0.28);background:rgba(15,23,42,0.85);color:#e2e8f0;font-size:11.5px;">
+        <select id="cloudTmFilter" onchange="renderCloudS2Checklist()" style="display:none;flex:1;min-width:130px;padding:6px 8px;border-radius:8px;border:1px solid rgba(148,163,184,0.28);background:rgba(15,23,42,0.85);color:#e2e8f0;font-size:11.5px;">
           <option value="">All Teammates</option>
         </select>
         <input type="number" id="cloudLimitInput" min="1" max="1000" placeholder="Limit (opt, e.g. 100)" style="width:132px;padding:6px 8px;border-radius:8px;border:1px solid rgba(148,163,184,0.28);background:rgba(15,23,42,0.85);color:#e2e8f0;font-size:11.5px;">
       </div>
       <div id="cloudS2Checklist" class="s1-checklist">
-        <div style="color:var(--muted);font-size:11.5px;padding:6px;">Loading unenriched batches from EXTRACTED CD MASTER...</div>
+        <div style="color:var(--muted);font-size:11.5px;padding:6px;">Loading your unenriched S1 batches...</div>
       </div>
       <div class="s1-btn-row" style="margin-top:8px;">
-        <button class="btn btn-s1-load" onclick="claimCloudSelected()">🎯 Claim &amp; Load Selected</button>
-        <button class="btn btn-enrich-all" style="margin-top:0;" onclick="claimCloudAll()">⚡ Claim All Unenriched</button>
+        <button class="btn btn-s1-load" id="claimCloudSelectedBtn" onclick="claimCloudSelected()">🎯 Load Selected Batches</button>
+        <button class="btn btn-enrich-all" id="claimCloudAllBtn" style="margin-top:0;" onclick="claimCloudAll()">⚡ Load All My Unenriched</button>
       </div>
     </div>
     <div class="balance-banner" id="balanceBanner">
@@ -6362,10 +6401,40 @@ function syncLogs(logs) {
   }
 }
 
-let isOwnerLaptop = true;
+let isOwnerLaptop = false;
 let cloudS2Data = null;
 let cloudShowOlder = false;
 let cloudSelectedKeys = new Set();
+
+function isEffectiveCloudOwner() {
+  return Boolean(isOwnerLaptop) && (!cloudS2Data || cloudS2Data.is_owner !== false);
+}
+
+function applyCloudS2ScopeUI() {
+  const effOwner = isEffectiveCloudOwner();
+  const titleEl = document.getElementById('cloudS2TitleText');
+  const sel = document.getElementById('cloudTmFilter');
+  const btnSel = document.getElementById('claimCloudSelectedBtn');
+  const btnAll = document.getElementById('claimCloudAllBtn');
+  if (titleEl) {
+    titleEl.textContent = effOwner ? '☁️ Shared Master Sheet Pool' : '☁️ My S1 Batches (Master Sheet)';
+  }
+  if (sel) {
+    if (effOwner) {
+      sel.style.display = '';
+    } else {
+      sel.style.display = 'none';
+      sel.value = '';
+      sel.innerHTML = '';
+    }
+  }
+  if (btnSel) {
+    btnSel.textContent = effOwner ? '🎯 Claim & Load Selected' : '🎯 Load Selected Batches';
+  }
+  if (btnAll) {
+    btnAll.textContent = effOwner ? '⚡ Claim All Unenriched' : '⚡ Load All My Unenriched';
+  }
+}
 
 async function refreshCloudS2Pool(showToastMsg = false) {
   const pill = document.getElementById('cloudS2Pill');
@@ -6380,18 +6449,28 @@ async function refreshCloudS2Pool(showToastMsg = false) {
       return;
     }
     cloudS2Data = d;
+    applyCloudS2ScopeUI();
+    const effOwner = isEffectiveCloudOwner();
     const sel = document.getElementById('cloudTmFilter');
-    if (sel) {
+    if (sel && effOwner) {
       const prev = sel.value;
       const tms = Array.isArray(d.teammates) ? d.teammates : [];
       sel.innerHTML = `<option value="">All Teammates (${d.total_unenriched_rows || 0} rows)</option>` +
         tms.map(t => `<option value="${escapeHtml(t.teammate_name)}">${escapeHtml(t.teammate_name)} (${t.unenriched_rows} left · ${t.today_rows} today)</option>`).join('');
       if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
     }
-    const lockedNote = d.active_claimed_by_others > 0 ? ` · 🔒 ${d.active_claimed_by_others} locked` : '';
+    const lockedNote = (effOwner && d.active_claimed_by_others > 0) ? ` · 🔒 ${d.active_claimed_by_others} locked` : '';
     if (pill) pill.textContent = `${d.total_unenriched_rows || 0} left (${d.today_unenriched_rows || 0} today)${lockedNote}`;
     renderCloudS2Checklist();
-    if (showToastMsg) showToast(`Master Sheet Pool: ${d.total_unenriched_rows || 0} unclaimed unenriched rows.`, 'info', 2800);
+    if (showToastMsg) {
+      showToast(
+        effOwner
+          ? `Master Sheet Pool: ${d.total_unenriched_rows || 0} unclaimed unenriched rows.`
+          : `My S1 Batches: ${d.total_unenriched_rows || 0} unenriched rows ready.`,
+        'info',
+        2800
+      );
+    }
   } catch (e) {
     if (pill) pill.textContent = 'Error';
   }
@@ -6412,30 +6491,36 @@ function toggleCloudBatchKey(bk, checked) {
 function renderCloudS2Checklist() {
   const box = document.getElementById('cloudS2Checklist');
   if (!box || !cloudS2Data) return;
-  const tmFilter = (document.getElementById('cloudTmFilter')?.value || '').trim().toLowerCase();
+  const effOwner = isEffectiveCloudOwner();
+  const tmFilter = effOwner ? (document.getElementById('cloudTmFilter')?.value || '').trim().toLowerCase() : '';
   const allBatches = Array.isArray(cloudS2Data.batches) ? cloudS2Data.batches : [];
   const filtered = allBatches.filter(b => {
     if (!cloudShowOlder && !b.is_today) return false;
-    if (tmFilter && String(b.teammate_name || '').toLowerCase() !== tmFilter) return false;
+    if (effOwner && tmFilter && String(b.teammate_name || '').toLowerCase() !== tmFilter) return false;
     return Number(b.unenriched_rows || 0) > 0;
   });
   if (!filtered.length) {
     const olderCnt = allBatches.filter(b => !b.is_today && Number(b.unenriched_rows || 0) > 0).length;
     box.innerHTML = `<div style="color:var(--muted);font-size:11.5px;padding:6px;">${
       !cloudShowOlder && olderCnt > 0
-        ? `No unenriched batches from today. Click <b>📂 Show Older Days</b> (${olderCnt} older batch${olderCnt === 1 ? '' : 'es'}).`
-        : '🟢 0 unclaimed unenriched batches matching this filter.'
+        ? (effOwner
+            ? `No unenriched batches from today. Click <b>📂 Show Older Days</b> (${olderCnt} older batch${olderCnt === 1 ? '' : 'es'}).`
+            : `No unenriched S1 batches of yours from today. Click <b>📂 Show Older Days</b> (${olderCnt} older batch${olderCnt === 1 ? '' : 'es'}).`)
+        : (effOwner
+            ? '🟢 0 unclaimed unenriched batches matching this filter.'
+            : '🟢 0 unenriched S1 batches of yours remaining.')
     }</div>`;
     return;
   }
   box.innerHTML = filtered.map(b => {
     const chk = cloudSelectedKeys.has(b.batch_key) ? 'checked' : '';
-    const lk = b.claimed_by_others > 0 ? ` · 🔒${b.claimed_by_others}` : '';
+    const lk = (effOwner && b.claimed_by_others > 0) ? ` · 🔒${b.claimed_by_others}` : '';
+    const tmPart = (effOwner && b.teammate_name) ? ` · ${escapeHtml(b.teammate_name)}` : '';
     return `
       <label class="s1-check-row" style="cursor:pointer;">
         <input type="checkbox" ${chk} onchange="toggleCloudBatchKey('${escapeHtml(b.batch_key)}', this.checked)">
         <span class="s1-check-fn" title="${escapeHtml(b.batch_key)}">
-          <b>${escapeHtml(b.batch_label)}</b> · ${escapeHtml(b.teammate_name)} <span style="color:var(--dim);">(${escapeHtml(b.date || '')})</span>
+          <b>${escapeHtml(b.batch_label)}</b>${tmPart} <span style="color:var(--dim);">(${escapeHtml(b.date || '')})</span>
         </span>
         <span class="s1-badge s1-badge-un">${b.unenriched_rows} left${lk}</span>
       </label>
@@ -6444,18 +6529,26 @@ function renderCloudS2Checklist() {
 }
 
 async function claimCloudSelected() {
+  const effOwner = isEffectiveCloudOwner();
   const keys = Array.from(cloudSelectedKeys);
-  const tm = (document.getElementById('cloudTmFilter')?.value || '').trim();
+  const tm = effOwner ? (document.getElementById('cloudTmFilter')?.value || '').trim() : '';
   const limRaw = parseInt(document.getElementById('cloudLimitInput')?.value || '0', 10);
   if (!keys.length && !tm) {
-    showToast('Select at least 1 batch or choose a teammate filter first.', 'error', 3200);
+    showToast(
+      effOwner
+        ? 'Select at least 1 batch or choose a teammate filter first.'
+        : 'Select at least 1 of your batches first.',
+      'error',
+      3200
+    );
     return;
   }
   await _doCloudClaim({ batch_keys: keys, teammate_name: tm, today_only: !cloudShowOlder && !keys.length, limit: limRaw > 0 ? limRaw : 500 });
 }
 
 async function claimCloudAll() {
-  const tm = (document.getElementById('cloudTmFilter')?.value || '').trim();
+  const effOwner = isEffectiveCloudOwner();
+  const tm = effOwner ? (document.getElementById('cloudTmFilter')?.value || '').trim() : '';
   const limRaw = parseInt(document.getElementById('cloudLimitInput')?.value || '0', 10);
   await _doCloudClaim({ batch_keys: [], teammate_name: tm, today_only: !cloudShowOlder, limit: limRaw > 0 ? limRaw : 500 });
 }
@@ -6803,6 +6896,7 @@ async function fetchStatus() {
     document.getElementById('progressBar').style.transform = `scaleX(${frac})`;
 
     isOwnerLaptop = Boolean(data.is_owner_laptop);
+    applyCloudS2ScopeUI();
     const ownerGrid = document.getElementById('ownerExportBtnGrid');
     if (ownerGrid) ownerGrid.style.display = isOwnerLaptop ? '' : 'none';
     updateLiveStatusPill(data);

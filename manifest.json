@@ -1,21 +1,21 @@
 {
-  "version": "1.5.8",
-  "release_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/tag/v1.5.8",
+  "version": "1.5.9",
+  "release_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/tag/v1.5.9",
   "s1": {
-    "version": "1.5.8",
+    "version": "1.5.9",
     "url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s1_extractor.py",
-    "mac_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.8/ETrust_S1_Only_Mac_App.zip",
-    "win_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.8/ETrust_S1_Only_Win_App.zip"
+    "mac_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.9/ETrust_S1_Only_Mac_App.zip",
+    "win_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.9/ETrust_S1_Only_Win_App.zip"
   },
   "s2": {
-    "version": "1.5.8",
+    "version": "1.5.9",
     "url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s2_enricher.py",
-    "mac_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.8/ETrust_S2_Only_Mac_App.zip",
-    "win_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.8/ETrust_S2_Only_Win_App.zip"
+    "mac_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.9/ETrust_S2_Only_Mac_App.zip",
+    "win_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.5.9/ETrust_S2_Only_Win_App.zip"
   },
-  "s1_version": "1.5.8",
+  "s1_version": "1.5.9",
   "s1_url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s1_extractor.py",
-  "s2_version": "1.5.8",
+  "s2_version": "1.5.9",
   "s2_url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s2_enricher.py",
-  "notes": "Global S1 Checked Memory (compressed intervals), Parallel Multi-Laptop Chunk Leasing (40-ID chunks, 15m auto-expiry, instant release on session kick/stop), S1 Force Re-check toggle, Shared Cloud S2 Pool, and Encrypted Teammate Vault."
+  "notes": "Strict Server-Side & UI Owner-Only Shared S2 Lock (teammate S2 apps strictly see & enrich only their own S1 batches; Owner HWIDs retain full fleet access), Global S1 Checked Memory & Chunk Leasing, and Encrypted Teammate Vault."
 }
