@@ -1,21 +1,21 @@
 {
-  "version": "1.6.0",
-  "release_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/tag/v1.6.0",
+  "version": "1.6.1",
+  "release_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/tag/v1.6.1",
   "s1": {
-    "version": "1.6.0",
+    "version": "1.6.1",
     "url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s1_extractor.py",
-    "mac_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.6.0/ETrust_S1_Only_Mac_App.zip",
-    "win_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.6.0/ETrust_S1_Only_Win_App.zip"
+    "mac_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.6.1/ETrust_S1_Only_Mac_App.zip",
+    "win_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.6.1/ETrust_S1_Only_Win_App.zip"
   },
   "s2": {
-    "version": "1.6.0",
+    "version": "1.6.1",
     "url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s2_enricher.py",
-    "mac_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.6.0/ETrust_S2_Only_Mac_App.zip",
-    "win_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.6.0/ETrust_S2_Only_Win_App.zip"
+    "mac_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.6.1/ETrust_S2_Only_Mac_App.zip",
+    "win_zip_url": "https://github.com/AriefCarlos/etrust-suite-releases/releases/download/v1.6.1/ETrust_S2_Only_Win_App.zip"
   },
-  "s1_version": "1.6.0",
+  "s1_version": "1.6.1",
   "s1_url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s1_extractor.py",
-  "s2_version": "1.6.0",
+  "s2_version": "1.6.1",
   "s2_url": "https://raw.githubusercontent.com/AriefCarlos/etrust-suite-releases/main/s2_enricher.py",
-  "notes": "Live Fleet S2 Enrichment Sync (teammate S2 UI automatically reflects real-time remaining counts across fleet with strict self-only privacy and zero other-teammate exposure), Unified Single-Source-of-Truth Tally Formula, Order-Number + CID Pre-Enrichment Auto-Skip with 3-min Mid-Batch Refresh, and IPv4-first Relay networking."
+  "notes": "S1 Target = Saved Upgrade: S1 now scans forward until Target Saved valid records are actually saved (preserving Global Checked Memory auto-skip), adds built-in Dead-Zone Safety Stop (2,000 consecutive empty checks) and Optional End-ID Ceiling, and leads live progress/UI with Saved / Target (%) | Checked | Fleet Skipped."
 }

@@ -279,9 +279,34 @@ state = {
 }
 state_lock = threading.Lock()
 _totals_cache = {"ts": 0.0, "data": None}
-state["progress"] = {"current": 0, "total": 0, "saved": 0, "percent": 0.0, "eta": "--:--", "eta_seconds": None, "eta_finish_time": "", "eta_label": ""}
+state["progress"] = {
+    "current": 0,
+    "checked": 0,
+    "total": 0,
+    "target_saved": 0,
+    "target_mode": "saved",
+    "saved": 0,
+    "percent": 0.0,
+    "eta": "--:--",
+    "eta_seconds": None,
+    "eta_finish_time": "",
+    "eta_label": "",
+    "skipped_global_checked": 0,
+    "fleet_skipped": 0,
+    "leased_by_others": 0,
+    "consecutive_empty": 0,
+    "dead_zone_limit": 2000,
+    "end_id_ceiling": 0,
+    "chunk_num": 0,
+    "force_recheck": False,
+}
 _loop_t0 = [None]
 _eta_samples = deque(maxlen=20)
+_save_eta_samples = deque(maxlen=15)
+_last_save_ts_for_eta = [None]
+DEFAULT_DEAD_ZONE_LIMIT = 2000
+S1_SLIDING_WINDOW_SPAN = 10000
+S1_MAX_CONSECUTIVE_EMPTY_WINDOWS = 25
 _MYT_TZ = timezone(timedelta(hours=8))
 _telemetry_lock = threading.Lock()
 _last_live_emit = [0.0]
@@ -362,11 +387,27 @@ def _compute_rolling_eta(samples, remaining, min_samples=4):
     }
 
 
-def update_prog(done_idx, total, saved, skipped_global=None, leased_others=None, chunk_num=None, force_recheck=None, item_duration=None):
+def update_prog(
+    done_idx,
+    total,
+    saved,
+    skipped_global=None,
+    leased_others=None,
+    chunk_num=None,
+    force_recheck=None,
+    item_duration=None,
+    saved_event=False,
+    consecutive_empty=None,
+    dead_zone_limit=None,
+    end_id_ceiling=None,
+):
+    now_t = time.time()
     if done_idx <= 0 or _loop_t0[0] is None:
-        _loop_t0[0] = time.time()
+        _loop_t0[0] = now_t
         if done_idx <= 0:
             _eta_samples.clear()
+            _save_eta_samples.clear()
+            _last_save_ts_for_eta[0] = now_t
     if item_duration is not None:
         try:
             d_val = float(item_duration)
@@ -374,22 +415,49 @@ def update_prog(done_idx, total, saved, skipped_global=None, leased_others=None,
                 _eta_samples.append(d_val)
         except Exception:
             pass
-    pct = round((done_idx / total) * 100, 1) if total > 0 else 0.0
-    rem_items = max(0, int(total or 0) - int(done_idx or 0))
-    eta_info = _compute_rolling_eta(_eta_samples, rem_items, min_samples=4)
+    if saved_event:
+        if _last_save_ts_for_eta[0] is not None:
+            dt_save = now_t - _last_save_ts_for_eta[0]
+            if 0.15 <= dt_save <= 600.0:
+                _save_eta_samples.append(dt_save)
+        _last_save_ts_for_eta[0] = now_t
+
+    tgt_saved = max(0, int(total or 0))
+    sav_i = max(0, int(saved or 0))
+    chk_i = max(0, int(done_idx or 0))
+    pct = min(100.0, round((sav_i / float(tgt_saved)) * 100.0, 1)) if tgt_saved > 0 else 0.0
+    rem_saves = max(0, tgt_saved - sav_i)
+    if len(_save_eta_samples) >= 3:
+        eta_info = _compute_rolling_eta(_save_eta_samples, rem_saves, min_samples=3)
+    elif sav_i >= 3 and chk_i > 0 and len(_eta_samples) >= 4:
+        avg_chk = sum(_eta_samples) / float(len(_eta_samples))
+        save_rate = max(0.02, sav_i / float(chk_i))
+        est_per_save = min(600.0, avg_chk / save_rate)
+        eta_info = _compute_rolling_eta([est_per_save] * 4, rem_saves, min_samples=4)
+    else:
+        eta_info = _compute_rolling_eta([], rem_saves, min_samples=3)
+
     with state_lock:
         prev = state.get("progress") or {}
+        sk_val = int(prev.get("skipped_global_checked", 0) if skipped_global is None else skipped_global)
         state["progress"] = {
-            "current": done_idx,
-            "total": total,
-            "saved": saved,
+            "current": chk_i,
+            "checked": chk_i,
+            "total": tgt_saved,
+            "target_saved": tgt_saved,
+            "target_mode": "saved",
+            "saved": sav_i,
             "percent": pct,
             "eta": eta_info["eta"],
             "eta_seconds": eta_info["eta_seconds"],
             "eta_finish_time": eta_info["eta_finish_time"],
             "eta_label": eta_info["eta_label"],
-            "skipped_global_checked": int(prev.get("skipped_global_checked", 0) if skipped_global is None else skipped_global),
+            "skipped_global_checked": sk_val,
+            "fleet_skipped": sk_val,
             "leased_by_others": int(prev.get("leased_by_others", 0) if leased_others is None else leased_others),
+            "consecutive_empty": int(prev.get("consecutive_empty", 0) if consecutive_empty is None else consecutive_empty),
+            "dead_zone_limit": int(prev.get("dead_zone_limit", DEFAULT_DEAD_ZONE_LIMIT) if dead_zone_limit is None else dead_zone_limit),
+            "end_id_ceiling": int(prev.get("end_id_ceiling", 0) if end_id_ceiling is None else end_id_ceiling),
             "chunk_num": int(prev.get("chunk_num", 0) if chunk_num is None else chunk_num),
             "force_recheck": bool(prev.get("force_recheck", False) if force_recheck is None else force_recheck),
         }
@@ -1567,6 +1635,7 @@ def _format_telegram_html(payload):
         "resumed": "▶️ <b>Resumed</b>",
         "stopped": "🛑 <b>Stopped</b>",
         "completed": "✅ <b>Batch Completed &amp; Excel Saved</b>",
+        "dead_zone": "🛑 <b>Dead-Zone Safety Stop — Auto-Stopped</b>",
         "crashed": "💥 <b>Tab Crashed (Aw, Snap!)</b>",
         "stalled": "⏱️ <b>Stalled (&gt;2 min) — Auto-Stopped</b>",
         "error": "🚨 <b>Error / Bug Alert</b>",
@@ -1588,7 +1657,15 @@ def _format_telegram_html(payload):
         lbl_t = "🎯 <b>Range:</b>" if ev not in ("app_opened", "license_activated") else "ℹ️ <b>Status:</b>"
         lines.append(f"{lbl_t} <code>{_html.escape(str(payload.get('target')))}</code>")
     if ev not in ("app_opened", "license_activated"):
-        lines.append(f"📊 <b>Progress:</b> {payload.get('current', 0)} / {payload.get('total', 0)} checked · <b>{payload.get('saved', 0)}</b> saved")
+        _sav = int(payload.get("saved", 0) or 0)
+        _tgt = int(payload.get("target_saved") or payload.get("total", 0) or 0)
+        _chk = int(payload.get("current", 0) or 0)
+        _fsk = int(payload.get("fleet_skipped", payload.get("skipped_global_checked", 0)) or 0)
+        _pct = min(100.0, round((_sav / float(_tgt)) * 100.0, 1)) if _tgt > 0 else 0.0
+        lines.append(
+            f"📊 <b>Saved:</b> <b>{_sav:,} / {_tgt:,}</b> ({_pct:.1f}%) | "
+            f"<b>Checked:</b> {_chk:,} | <b>Fleet Skipped:</b> {_fsk:,}"
+        )
     out_fn = (payload.get("output_filename") or "").strip()
     if out_fn:
         lines.append(f"📄 <b>Excel Saved:</b> <code>{_html.escape(out_fn)}</code>")
@@ -1602,7 +1679,7 @@ def _format_telegram_html(payload):
     err = (payload.get("error") or "").strip()
     if err:
         snippet = err[-750:] if len(err) > 750 else err
-        lbl = "📌 <b>Alert Details:</b>" if ev in ("stalled", "crashed") else "🧨 <b>Error Trace:</b>"
+        lbl = "📌 <b>Alert Details:</b>" if ev in ("stalled", "crashed", "dead_zone") else "🧨 <b>Error Trace:</b>"
         lines.append(f"{lbl}\n<pre>{_html.escape(snippet)}</pre>")
     lines.append(f"🕒 <i>{_html.escape(payload.get('timestamp', ''))}</i>")
     return "\n".join(lines)
@@ -1659,8 +1736,15 @@ def emit_telemetry(
                 "processed_count": int(current or 0),
                 "total": int(total or 0),
                 "total_target": int(total or 0),
+                "target_saved": int(total or 0),
+                "target_mode": "saved",
                 "saved": int(saved or 0),
                 "saved_count": int(saved or 0),
+                "skipped_global_checked": int(_p_snap.get("skipped_global_checked") or 0),
+                "fleet_skipped": int(_p_snap.get("skipped_global_checked") or 0),
+                "consecutive_empty": int(_p_snap.get("consecutive_empty") or 0),
+                "dead_zone_limit": int(_p_snap.get("dead_zone_limit") or DEFAULT_DEAD_ZONE_LIMIT),
+                "end_id_ceiling": int(_p_snap.get("end_id_ceiling") or 0),
                 "current_id": str(current_item or ""),
                 "current_item": str(current_item or ""),
                 "last_extracted_id": str(last_extracted_id or ""),
@@ -3645,8 +3729,149 @@ def is_page_crashed(page, crash_event=None):
             return True
         return False
 
-def extraction_worker(start_num, count, force_bypass=False, force_recheck=False):
-    end_num = start_num + count - 1
+class _TargetSavedController:
+    """Authoritative state machine for S1 'Target = Saved' extraction with
+    Dead-Zone Safety Stop, Optional End-ID Ceiling, and Sliding Window Chunk Leasing."""
+
+    def __init__(
+        self,
+        start_num,
+        target_saved,
+        end_id_ceiling=0,
+        dead_zone_limit=DEFAULT_DEAD_ZONE_LIMIT,
+        window_span=S1_SLIDING_WINDOW_SPAN,
+    ):
+        self.start_num = int(start_num)
+        self.target_saved = max(1, int(target_saved or 1))
+        self.end_id_ceiling = int(end_id_ceiling or 0)
+        if self.end_id_ceiling > 0 and self.end_id_ceiling < self.start_num:
+            raise ValueError("End ID ceiling must be >= Starting Customer ID.")
+        self.dead_zone_limit = max(1, int(dead_zone_limit or DEFAULT_DEAD_ZONE_LIMIT))
+        self.window_span = max(40, min(40000, int(window_span or S1_SLIDING_WINDOW_SPAN)))
+
+        self.saved_count = 0
+        self.checked_count = 0
+        self.consecutive_empty = 0
+        self.prior_windows_skipped = 0
+        self.current_window_skipped = 0
+        self.leased_by_others = 0
+        self.empty_window_slides = 0
+
+        self.window_start = self.start_num
+        self.window_end = self._compute_window_end(self.window_start)
+        self.local_cursor = self.start_num
+        self.stop_reason = ""  # "target_saved" | "dead_zone" | "end_id_ceiling" | "all_checked_limit"
+
+    def _compute_window_end(self, w_start):
+        w_end = w_start + self.window_span - 1
+        if self.end_id_ceiling > 0:
+            w_end = min(w_end, self.end_id_ceiling)
+        return w_end
+
+    @property
+    def fleet_skipped(self):
+        return self.prior_windows_skipped + self.current_window_skipped
+
+    @property
+    def percent(self):
+        if self.target_saved <= 0:
+            return 0.0
+        return min(100.0, round((self.saved_count / float(self.target_saved)) * 100.0, 1))
+
+    @property
+    def range_label(self):
+        if self.end_id_ceiling > 0:
+            return f"{self.start_num} → {self.end_id_ceiling} (Target: {self.target_saved:,} saved)"
+        return f"{self.start_num}+ (Target: {self.target_saved:,} saved)"
+
+    def format_progress_line(self):
+        return (
+            f"Saved: {self.saved_count:,} / {self.target_saved:,} ({self.percent:.1f}%) "
+            f"| Checked: {self.checked_count:,} | Fleet Skipped: {self.fleet_skipped:,}"
+        )
+
+    def should_stop(self):
+        return bool(self.stop_reason)
+
+    def id_exceeds_ceiling(self, cid_num):
+        return self.end_id_ceiling > 0 and int(cid_num) > self.end_id_ceiling
+
+    def record_saved(self, cid_num=0):
+        self.checked_count += 1
+        self.saved_count += 1
+        self.consecutive_empty = 0
+        if self.saved_count >= self.target_saved:
+            self.stop_reason = "target_saved"
+            return "target_saved"
+        if self.end_id_ceiling > 0 and int(cid_num or 0) >= self.end_id_ceiling:
+            self.stop_reason = "end_id_ceiling"
+            return "end_id_ceiling"
+        return ""
+
+    def record_empty(self, cid_num=0):
+        self.checked_count += 1
+        self.consecutive_empty += 1
+        if self.consecutive_empty >= self.dead_zone_limit:
+            self.stop_reason = "dead_zone"
+            return "dead_zone"
+        if self.end_id_ceiling > 0 and int(cid_num or 0) >= self.end_id_ceiling:
+            self.stop_reason = "end_id_ceiling"
+            return "end_id_ceiling"
+        return ""
+
+    def note_window_stats(self, skipped_in_window, leased_in_window=0):
+        self.current_window_skipped = max(self.current_window_skipped, int(skipped_in_window or 0))
+        self.leased_by_others = int(leased_in_window or 0)
+
+    def can_advance_window(self):
+        if self.stop_reason:
+            return False
+        if self.end_id_ceiling > 0 and self.window_end >= self.end_id_ceiling:
+            self.stop_reason = "end_id_ceiling"
+            return False
+        if self.empty_window_slides >= S1_MAX_CONSECUTIVE_EMPTY_WINDOWS:
+            self.stop_reason = "all_checked_limit"
+            return False
+        return True
+
+    def advance_window(self, had_work_in_window=False):
+        if not self.can_advance_window():
+            return False
+        self.prior_windows_skipped += self.current_window_skipped
+        self.current_window_skipped = 0
+        if had_work_in_window:
+            self.empty_window_slides = 0
+        else:
+            self.empty_window_slides += 1
+        self.window_start = self.window_end + 1
+        self.window_end = self._compute_window_end(self.window_start)
+        return True
+
+    def next_local_fallback_chunk(self, chunk_size=S1_CHUNK_SIZE):
+        if self.stop_reason:
+            return []
+        if self.end_id_ceiling > 0 and self.local_cursor > self.end_id_ceiling:
+            self.stop_reason = "end_id_ceiling"
+            return []
+        c_end = self.local_cursor + max(1, int(chunk_size or S1_CHUNK_SIZE)) - 1
+        if self.end_id_ceiling > 0:
+            c_end = min(c_end, self.end_id_ceiling)
+        ids = list(range(self.local_cursor, c_end + 1))
+        self.local_cursor = c_end + 1
+        return ids
+
+
+def extraction_worker(start_num, count, force_bypass=False, force_recheck=False, end_id_ceiling=0, dead_zone_limit=DEFAULT_DEAD_ZONE_LIMIT):
+    target_saved = max(1, int(count or 1))
+    end_id_ceiling = int(end_id_ceiling or 0)
+    dead_zone_limit = max(1, int(dead_zone_limit or DEFAULT_DEAD_ZONE_LIMIT))
+    ctrl = _TargetSavedController(
+        start_num=start_num,
+        target_saved=target_saved,
+        end_id_ceiling=end_id_ceiling,
+        dead_zone_limit=dead_zone_limit,
+    )
+    end_num = end_id_ceiling if end_id_ceiling > 0 else ctrl.window_end
     timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
     temp_excel_filename = f"S1_running_{start_num}_{timestamp_str}.xlsx"
     temp_excel_filepath = os.path.join(EXCEL_DIR, temp_excel_filename)
@@ -3658,7 +3883,7 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
     last_saved_customer_id = ""
     caffeinate_proc = None
     session_code = generate_session_code()
-    range_label = f"{start_num} → {end_num}"
+    range_label = ctrl.range_label
     run_outcome = "completed"
     error_trace = ""
     checked_cnt = 0
@@ -3673,6 +3898,8 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
     chunk_num = 0
     total_confirmed_this_run = 0
     recheck_cursor = start_num
+    had_work_in_cur_window = False
+    milestones_sent = set()
 
     page_crashed_event = threading.Event()
     stall_triggered_event = threading.Event()
@@ -3689,30 +3916,42 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
         _pending_recent_ids.clear()
 
     # v2.1.0 Pre-flight Global Checked Memory status check (read-only, non-blocking fallback if offline)
-    _send_info_only_excel_dup_check(start_num, end_num, session_code)
-    total_work = int(count)
-    preflight = _s1_checked_status(start_num, end_num, session_code=session_code, force_recheck=force_recheck)
+    _send_info_only_excel_dup_check(start_num, ctrl.window_end, session_code)
+    total_work = target_saved
+    preflight = _s1_checked_status(start_num, ctrl.window_end, session_code=session_code, force_recheck=force_recheck)
     if isinstance(preflight, dict) and preflight.get("ok"):
-        skipped_global_checked = 0 if force_recheck else int(preflight.get("range_checked_count") or 0)
-        leased_by_others = int(preflight.get("range_leased_count") or 0)
+        pf_skipped = 0 if force_recheck else int(preflight.get("range_checked_count") or 0)
+        pf_leased = int(preflight.get("range_leased_count") or 0)
         avail_cnt = int(preflight.get("range_available_count") or 0)
+        ctrl.note_window_stats(pf_skipped, pf_leased)
+        skipped_global_checked = ctrl.fleet_skipped
+        leased_by_others = pf_leased
+        ceil_note = f" (End ID ceiling: {end_id_ceiling})" if end_id_ceiling > 0 else " (open-ended until Target Saved)"
         if force_recheck:
-            add_log(f"🔄 Force Re-check ENABLED — will re-scan all {count} IDs in {range_label} (other laptops leased: {leased_by_others}).")
+            add_log(
+                f"🔄 Force Re-check ENABLED — Target Saved: {target_saved:,} starting at {start_num}{ceil_note} "
+                f"(dead-zone stop: {dead_zone_limit:,} empty checks; other laptops leased: {leased_by_others})."
+            )
         else:
             add_log(
-                f"🧠 Global Checked Memory: {skipped_global_checked}/{count} IDs already checked, "
-                f"{leased_by_others} leased by other laptops, {avail_cnt} available to scan."
+                f"🧠 Global Checked Memory (Window {ctrl.window_start} → {ctrl.window_end}): "
+                f"{pf_skipped:,} already checked, {leased_by_others:,} leased by others, {avail_cnt:,} available · "
+                f"Target Saved: {target_saved:,}{ceil_note} · Dead-zone stop: {dead_zone_limit:,} empty."
             )
-            if avail_cnt > 0:
-                total_work = avail_cnt
-            else:
+            # Only short-circuit pre-flight if a bounded End-ID ceiling was explicitly set AND has 0 free IDs
+            if avail_cnt <= 0 and end_id_ceiling > 0 and ctrl.window_end >= end_id_ceiling:
                 msg_all_done = (
-                    f"All {count} IDs in {range_label} are already checked in Global Checked Memory "
-                    f"({skipped_global_checked} checked, {leased_by_others} leased by other laptops). "
+                    f"All IDs in {start_num} → {end_id_ceiling} are already checked in Global Checked Memory "
+                    f"({skipped_global_checked:,} fleet skipped, {leased_by_others:,} leased by other laptops). "
                     f"Enable 'Force Re-check' to re-scan."
                 )
                 add_log(f"✅ {msg_all_done}")
-                update_prog(0, 0, 0, skipped_global=skipped_global_checked, leased_others=leased_by_others, chunk_num=0, force_recheck=force_recheck)
+                update_prog(
+                    0, target_saved, 0,
+                    skipped_global=skipped_global_checked, leased_others=leased_by_others,
+                    chunk_num=0, force_recheck=force_recheck,
+                    consecutive_empty=0, dead_zone_limit=dead_zone_limit, end_id_ceiling=end_id_ceiling,
+                )
                 with state_lock:
                     state["status_mode"] = "completed"
                     state["status_alert"] = msg_all_done
@@ -3724,12 +3963,17 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
     else:
         add_log("ℹ️ Global Checked Memory relay check skipped (offline/timeout) — will retry when claiming chunks.")
 
-    update_prog(0, total_work, 0, skipped_global=skipped_global_checked, leased_others=leased_by_others, chunk_num=0, force_recheck=force_recheck)
+    update_prog(
+        0, target_saved, 0,
+        skipped_global=skipped_global_checked, leased_others=leased_by_others,
+        chunk_num=0, force_recheck=force_recheck,
+        consecutive_empty=0, dead_zone_limit=dead_zone_limit, end_id_ceiling=end_id_ceiling,
+    )
     emit_telemetry(
         "started", "Running", range_label,
-        current=0, total=total_work, saved=0, current_item=str(start_num),
+        current=0, total=target_saved, saved=0, current_item=str(start_num),
         send_telegram=True, session_code=session_code,
-        range_start=start_num, range_end=end_num,
+        range_start=start_num, range_end=(end_id_ceiling if end_id_ceiling > 0 else start_num),
         range_warned=True,
         auto_skip_mode=not force_recheck,
     )
@@ -3917,36 +4161,111 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
                         f"Last extracted Customer ID: {last_saved_customer_id or 'None'}."
                     )
 
-            # Claim initial chunk of 40 unchecked, unleased IDs from Cloud Relay (fallback to sequential scan if Relay unreachable)
+            # Claim initial chunk of 40 unchecked, unleased IDs via Sliding Window (fallback to sequential scan if Relay unreachable)
             relay_leasing_active = True
             pending_chunk_ids = []
-            local_fallback_cursor = start_num
-            first_claim = _s1_claim_chunk(
-                start_num, end_num, session_code=session_code, chunk_size=S1_CHUNK_SIZE,
-                force_recheck=force_recheck, cursor=recheck_cursor,
-            )
-            if isinstance(first_claim, dict) and first_claim.get("ok"):
-                active_lease_id = str(first_claim.get("lease_id") or "")
-                pending_chunk_ids = [int(x) for x in (first_claim.get("ids") or []) if int(x) > 0]
-                skipped_global_checked = int(first_claim.get("skipped_checked_in_range") or 0)
-                leased_by_others = int(first_claim.get("leased_by_others_in_range") or 0)
-                rem_avail = int(first_claim.get("remaining_available") or 0)
-                total_work = max(len(pending_chunk_ids) + rem_avail, len(pending_chunk_ids))
-                if pending_chunk_ids:
-                    chunk_num = 1
-                    add_log(
-                        f"🤝 Claimed Chunk #{chunk_num}: {len(pending_chunk_ids)} IDs "
-                        f"({pending_chunk_ids[0]} → {pending_chunk_ids[-1]}) · "
-                        f"Auto-skipped: {skipped_global_checked} · Other laptops: {leased_by_others}"
+
+            def _claim_next_sliding_chunk(commit_prev=False):
+                nonlocal active_lease_id, chunk_confirmed_ids, chunk_num, skipped_global_checked, leased_by_others, had_work_in_cur_window, relay_leasing_active, recheck_cursor, end_num
+                dev_lbl_now = _resolve_teammate_name(DEVICE_ID) or _resolve_first_name() or DEVICE_ID
+                if commit_prev:
+                    # Commit confirmed checked IDs and request next chunk in current window
+                    commit_res = _s1_commit_and_claim_next(
+                        active_lease_id,
+                        chunk_confirmed_ids,
+                        session_code=session_code,
+                        next_claim={
+                            "device_id": DEVICE_ID,
+                            "device_label": dev_lbl_now,
+                            "session_code": session_code,
+                            "start_id": ctrl.window_start,
+                            "end_id": ctrl.window_end,
+                            "chunk_size": S1_CHUNK_SIZE,
+                            "force_recheck": force_recheck,
+                            "cursor": max(recheck_cursor, ctrl.window_start),
+                            "ttl_sec": 900,
+                        },
                     )
+                    if not (isinstance(commit_res, dict) and commit_res.get("ok")):
+                        add_log("⚠️ Could not commit chunk to Cloud Relay (will release on exit). Ending batch safely.")
+                        return []
+                    add_log(
+                        f"🧠 Committed Chunk #{chunk_num} ({len(chunk_confirmed_ids)} confirmed checked -> "
+                        f"{commit_res.get('interval_count', '?')} compressed intervals)."
+                    )
+                    chunk_confirmed_ids = []
+                    active_lease_id = ""
+                    claim_obj = commit_res.get("next_claim") if isinstance(commit_res.get("next_claim"), dict) else {}
                 else:
-                    add_log(f"✅ No free IDs remaining in {range_label} (auto-skipped: {skipped_global_checked}, leased by others: {leased_by_others}).")
-                update_prog(0, total_work, 0, skipped_global=skipped_global_checked, leased_others=leased_by_others, chunk_num=chunk_num, force_recheck=force_recheck)
-            else:
-                relay_leasing_active = False
-                pending_chunk_ids = [start_num + k for k in range(count)]
-                total_work = len(pending_chunk_ids)
-                add_log("⚠️ Could not reach Cloud Relay for chunk leasing — running safe sequential local fallback.")
+                    claim_obj = _s1_claim_chunk(
+                        ctrl.window_start, ctrl.window_end, session_code=session_code, chunk_size=S1_CHUNK_SIZE,
+                        force_recheck=force_recheck, cursor=max(recheck_cursor, ctrl.window_start),
+                    )
+                    if not (isinstance(claim_obj, dict) and claim_obj.get("ok")):
+                        relay_leasing_active = False
+                        add_log("⚠️ Could not reach Cloud Relay for chunk leasing — running safe sequential local fallback.")
+                        return ctrl.next_local_fallback_chunk(S1_CHUNK_SIZE)
+
+                # Slide forward through exhausted windows until we find free IDs OR hit ceiling/safety cap
+                while True:
+                    if not (isinstance(claim_obj, dict) and claim_obj.get("ok")):
+                        add_log("⚠️ Next chunk claim failed — ending batch cleanly and preserving saved rows.")
+                        return []
+                    active_lease_id = str(claim_obj.get("lease_id") or "")
+                    got_ids = [int(x) for x in (claim_obj.get("ids") or []) if int(x) > 0 and not ctrl.id_exceeds_ceiling(int(x))]
+                    ctrl.note_window_stats(
+                        int(claim_obj.get("skipped_checked_in_range") or 0),
+                        int(claim_obj.get("leased_by_others_in_range") or 0),
+                    )
+                    skipped_global_checked = ctrl.fleet_skipped
+                    leased_by_others = ctrl.leased_by_others
+                    if got_ids:
+                        had_work_in_cur_window = True
+                        chunk_num += 1
+                        end_num = ctrl.window_end
+                        add_log(
+                            f"🤝 Claimed Chunk #{chunk_num}: {len(got_ids)} IDs ({got_ids[0]} → {got_ids[-1]}) · "
+                            f"{ctrl.format_progress_line()}"
+                        )
+                        update_prog(
+                            ctrl.checked_count, target_saved, ctrl.saved_count,
+                            skipped_global=skipped_global_checked, leased_others=leased_by_others,
+                            chunk_num=chunk_num, force_recheck=force_recheck,
+                            consecutive_empty=ctrl.consecutive_empty, dead_zone_limit=dead_zone_limit, end_id_ceiling=end_id_ceiling,
+                        )
+                        return got_ids
+
+                    # No IDs in current window: either slide to next window or stop at ceiling/limit
+                    if ctrl.advance_window(had_work_in_window=had_work_in_cur_window):
+                        had_work_in_cur_window = False
+                        recheck_cursor = max(recheck_cursor, ctrl.window_start)
+                        end_num = ctrl.window_end
+                        add_log(
+                            f"⏭️ Window exhausted (Fleet Skipped so far: {ctrl.fleet_skipped:,}) — "
+                            f"sliding forward to {ctrl.window_start} → {ctrl.window_end} to reach Target Saved ({ctrl.saved_count:,}/{target_saved:,})..."
+                        )
+                        claim_obj = _s1_claim_chunk(
+                            ctrl.window_start, ctrl.window_end, session_code=session_code, chunk_size=S1_CHUNK_SIZE,
+                            force_recheck=force_recheck, cursor=recheck_cursor,
+                        )
+                        continue
+
+                    if ctrl.stop_reason == "end_id_ceiling":
+                        if claim_obj.get("waiting_for_other_leases"):
+                            add_log(f"✅ End ID ceiling {end_id_ceiling} reached! ({leased_by_others} remaining IDs are being finished by other laptops.)")
+                        else:
+                            add_log(f"✅ End ID ceiling {end_id_ceiling} reached — {ctrl.format_progress_line()}.")
+                    elif ctrl.stop_reason == "all_checked_limit":
+                        add_log(f"✅ Stopped after scanning {S1_MAX_CONSECUTIVE_EMPTY_WINDOWS} consecutive already-checked windows ({ctrl.fleet_skipped:,} Fleet Skipped) with no free IDs.")
+                    return []
+
+            pending_chunk_ids = _claim_next_sliding_chunk(commit_prev=False)
+            update_prog(
+                ctrl.checked_count, target_saved, ctrl.saved_count,
+                skipped_global=skipped_global_checked, leased_others=leased_by_others,
+                chunk_num=chunk_num, force_recheck=force_recheck,
+                consecutive_empty=ctrl.consecutive_empty, dead_zone_limit=dead_zone_limit, end_id_ceiling=end_id_ceiling,
+            )
 
             def _open_fresh_hs_config_page(ctx, old_pg, crash_ev, reason="periodic RAM recycle"):
                 """Open a fresh Playwright page inside the SAME authenticated context (zero extra MFA OTP),
@@ -4137,7 +4456,16 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
                         _recover_s1_tab_crash(current_num, current_str, _pre_ce, already_saved=False)
                         continue
 
-                    add_log(f"[{checked_cnt + 1}/{max(total_work, checked_cnt + 1)}] [Chunk #{max(1, chunk_num)}] Searching Customer ID {current_str}...")
+                    if ctrl.id_exceeds_ceiling(current_num):
+                        ctrl.stop_reason = "end_id_ceiling"
+                        add_log(f"🏁 End ID ceiling {end_id_ceiling} reached — {ctrl.format_progress_line()}.")
+                        stop_loop_now = True
+                        break
+
+                    add_log(
+                        f"[Saved {ctrl.saved_count:,}/{target_saved:,} | Check #{ctrl.checked_count + 1:,}] "
+                        f"[Chunk #{max(1, chunk_num)}] Searching Customer ID {current_str}..."
+                    )
 
                     try:
                         target = page
@@ -4402,26 +4730,78 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
                         if grid_status == "NO_DATA_CONFIRMED":
                             # Confirmed empty by rendered HS Configuration grid -> mark checked!
                             consecutive_tab_crashes = 0
+                            last_extract_ts[0] = time.time()  # Active confirmed check -> browser is healthy, not stalled!
                             chunk_confirmed_ids.append(current_num)
                             total_confirmed_this_run += 1
                             last_completed_num = current_num
                             recheck_cursor = max(recheck_cursor, current_num + 1)
-                            checked_cnt += 1
+                            stop_sig = ctrl.record_empty(current_num)
+                            checked_cnt = ctrl.checked_count
                             _hb_metrics["current"] = checked_cnt
-                            _hb_metrics["saved"] = len(extracted_records)
+                            _hb_metrics["saved"] = ctrl.saved_count
                             _hb_metrics["current_item"] = current_str
-                            update_prog(checked_cnt, total_work, len(extracted_records), skipped_global=skipped_global_checked, leased_others=leased_by_others, chunk_num=chunk_num, force_recheck=force_recheck, item_duration=(time.time() - item_active_t0))
-                            emit_live_progress(range_label, checked_cnt, total_work, len(extracted_records), last_saved_customer_id or current_str, session_code)
+                            update_prog(
+                                checked_cnt, target_saved, ctrl.saved_count,
+                                skipped_global=ctrl.fleet_skipped, leased_others=leased_by_others,
+                                chunk_num=chunk_num, force_recheck=force_recheck,
+                                item_duration=(time.time() - item_active_t0),
+                                consecutive_empty=ctrl.consecutive_empty, dead_zone_limit=dead_zone_limit, end_id_ceiling=end_id_ceiling,
+                            )
+                            emit_live_progress(range_label, checked_cnt, target_saved, ctrl.saved_count, last_saved_customer_id or current_str, session_code)
+                            if stop_sig == "dead_zone":
+                                run_outcome = "dead_zone"
+                                error_trace = (
+                                    f"Stopped: Dead-zone limit reached — {dead_zone_limit:,} consecutive empty checks "
+                                    f"without saving a valid record. {ctrl.format_progress_line()}."
+                                )
+                                add_log(f"🛑 {error_trace}")
+                                with state_lock:
+                                    state["status_mode"] = "dead_zone"
+                                    state["status_alert"] = f"Stopped: Dead-zone limit reached — {dead_zone_limit:,} consecutive empty checks"
+                                play_alert_bell("Glass")
+                                bell_already_rung = True
+                                stop_loop_now = True
+                                break
+                            if stop_sig == "end_id_ceiling":
+                                add_log(f"🏁 Reached End ID ceiling {end_id_ceiling} — {ctrl.format_progress_line()}.")
+                                stop_loop_now = True
+                                break
                             continue
 
                         if grid_status == "GRID_MISSING" or popup_failed_after_found or not popup_frame:
                             # Unconfirmed (network glitch / popup timeout) -> DO NOT add to chunk_confirmed_ids!
+                            last_extract_ts[0] = time.time()
                             recheck_cursor = max(recheck_cursor, current_num + 1)
-                            checked_cnt += 1
+                            stop_sig = ctrl.record_empty(current_num)
+                            checked_cnt = ctrl.checked_count
                             _hb_metrics["current"] = checked_cnt
-                            _hb_metrics["saved"] = len(extracted_records)
+                            _hb_metrics["saved"] = ctrl.saved_count
                             _hb_metrics["current_item"] = current_str
-                            update_prog(checked_cnt, total_work, len(extracted_records), skipped_global=skipped_global_checked, leased_others=leased_by_others, chunk_num=chunk_num, force_recheck=force_recheck, item_duration=(time.time() - item_active_t0))
+                            update_prog(
+                                checked_cnt, target_saved, ctrl.saved_count,
+                                skipped_global=ctrl.fleet_skipped, leased_others=leased_by_others,
+                                chunk_num=chunk_num, force_recheck=force_recheck,
+                                item_duration=(time.time() - item_active_t0),
+                                consecutive_empty=ctrl.consecutive_empty, dead_zone_limit=dead_zone_limit, end_id_ceiling=end_id_ceiling,
+                            )
+                            if stop_sig == "dead_zone":
+                                run_outcome = "dead_zone"
+                                error_trace = (
+                                    f"Stopped: Dead-zone limit reached — {dead_zone_limit:,} consecutive empty checks "
+                                    f"without saving a valid record. {ctrl.format_progress_line()}."
+                                )
+                                add_log(f"🛑 {error_trace}")
+                                with state_lock:
+                                    state["status_mode"] = "dead_zone"
+                                    state["status_alert"] = f"Stopped: Dead-zone limit reached — {dead_zone_limit:,} consecutive empty checks"
+                                play_alert_bell("Glass")
+                                bell_already_rung = True
+                                stop_loop_now = True
+                                break
+                            if stop_sig == "end_id_ceiling":
+                                add_log(f"🏁 Reached End ID ceiling {end_id_ceiling} — {ctrl.format_progress_line()}.")
+                                stop_loop_now = True
+                                break
                             continue
 
                         if not sleep_interruptible(0.5):
@@ -4535,6 +4915,47 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
                         recheck_cursor = max(recheck_cursor, current_num + 1)
                         continue
 
+                    # Guard against completely empty popup scrape (invalid record -> do NOT count toward Target Saved)
+                    if not any(str(scraped.get(k) or "").strip() for k in ("order_no", "cust_name", "nric", "product")):
+                        add_log(f"  ⚠️ Blank Basic Info popup for {current_str} — not counted as saved & not marked checked.")
+                        try:
+                            close_basic_info_popup(page, popup_page, is_sep_win)
+                        except Exception:
+                            pass
+                        last_extract_ts[0] = time.time()
+                        recheck_cursor = max(recheck_cursor, current_num + 1)
+                        stop_sig = ctrl.record_empty(current_num)
+                        checked_cnt = ctrl.checked_count
+                        _hb_metrics["current"] = checked_cnt
+                        _hb_metrics["saved"] = ctrl.saved_count
+                        _hb_metrics["current_item"] = current_str
+                        update_prog(
+                            checked_cnt, target_saved, ctrl.saved_count,
+                            skipped_global=ctrl.fleet_skipped, leased_others=leased_by_others,
+                            chunk_num=chunk_num, force_recheck=force_recheck,
+                            item_duration=(time.time() - item_active_t0),
+                            consecutive_empty=ctrl.consecutive_empty, dead_zone_limit=dead_zone_limit, end_id_ceiling=end_id_ceiling,
+                        )
+                        if stop_sig == "dead_zone":
+                            run_outcome = "dead_zone"
+                            error_trace = (
+                                f"Stopped: Dead-zone limit reached — {dead_zone_limit:,} consecutive empty checks "
+                                f"without saving a valid record. {ctrl.format_progress_line()}."
+                            )
+                            add_log(f"🛑 {error_trace}")
+                            with state_lock:
+                                state["status_mode"] = "dead_zone"
+                                state["status_alert"] = f"Stopped: Dead-zone limit reached — {dead_zone_limit:,} consecutive empty checks"
+                            play_alert_bell("Glass")
+                            bell_already_rung = True
+                            stop_loop_now = True
+                            break
+                        if stop_sig == "end_id_ceiling":
+                            add_log(f"🏁 Reached End ID ceiling {end_id_ceiling} — {ctrl.format_progress_line()}.")
+                            stop_loop_now = True
+                            break
+                        continue
+
                     rec = {
                         "Customer ID": current_str,
                         "Order Number": scraped["order_no"],
@@ -4553,10 +4974,13 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
                     if _is_owner_laptop():
                         save_to_excel(extracted_records, temp_excel_filepath, mirror_desktop=False)
                     else:
-                        _vault_save_running_checkpoint(session_code, extracted_records, start_num, end_num)
+                        _vault_save_running_checkpoint(session_code, extracted_records, start_num, max(end_num, current_num))
                     last_extract_ts[0] = time.time()
                     last_saved_customer_id = current_str
-                    add_log(f"✅ Saved {current_str} | Order: {scraped['order_no']} | {scraped['cust_name']} | {scraped['nric']} | {scraped['product']}")
+                    add_log(
+                        f"✅ Saved #{len(extracted_records):,}/{target_saved:,} ({current_str}) | "
+                        f"Order: {scraped['order_no']} | {scraped['cust_name']} | {scraped['nric']} | {scraped['product']}"
+                    )
 
                     # Step K: Click CLOSE on the Popup and verify closed (with crash auto-recovery)
                     _crashed_on_close = False
@@ -4574,18 +4998,38 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
                     if not _crashed_on_close:
                         consecutive_tab_crashes = 0
 
-                    # Step L: Loop to next Customer ID in chunk
+                    # Step L: Update Target=Saved controller & check stop conditions
                     last_completed_num = current_num
                     recheck_cursor = max(recheck_cursor, current_num + 1)
-                    checked_cnt += 1
+                    stop_sig = ctrl.record_saved(current_num)
+                    checked_cnt = ctrl.checked_count
                     _hb_metrics["current"] = checked_cnt
-                    _hb_metrics["saved"] = len(extracted_records)
+                    _hb_metrics["saved"] = ctrl.saved_count
                     _hb_metrics["current_item"] = current_str
-                    update_prog(checked_cnt, total_work, len(extracted_records), skipped_global=skipped_global_checked, leased_others=leased_by_others, chunk_num=chunk_num, force_recheck=force_recheck, item_duration=(time.time() - item_active_t0))
-                    emit_live_progress(
-                        range_label, checked_cnt, total_work, len(extracted_records), current_str, session_code,
-                        new_id_entry={"customer_id": current_str, "order_no": scraped.get("order_no", ""), "saved": True},
+                    update_prog(
+                        checked_cnt, target_saved, ctrl.saved_count,
+                        skipped_global=ctrl.fleet_skipped, leased_others=leased_by_others,
+                        chunk_num=chunk_num, force_recheck=force_recheck,
+                        item_duration=(time.time() - item_active_t0),
+                        saved_event=True,
+                        consecutive_empty=0, dead_zone_limit=dead_zone_limit, end_id_ceiling=end_id_ceiling,
                     )
+                    emit_live_progress(
+                        range_label, checked_cnt, target_saved, ctrl.saved_count, current_str, session_code,
+                        new_id_entry={"customer_id": current_str, "order_no": scraped.get("order_no", ""), "saved": True},
+                        force=(stop_sig != ""),
+                    )
+
+
+                    if stop_sig == "target_saved":
+                        add_log(f"🎯 Target Saved reached! {ctrl.format_progress_line()} (Last ID: {current_str}).")
+                        stop_loop_now = True
+                        break
+                    if stop_sig == "end_id_ceiling":
+                        add_log(f"🏁 End ID ceiling {end_id_ceiling} reached — {ctrl.format_progress_line()}.")
+                        stop_loop_now = True
+                        break
+
                     if not sleep_interruptible(0.6):
                         if stall_triggered_event.is_set():
                             _check_watchdog_and_crash(current_str)
@@ -4593,63 +5037,18 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
                         stop_loop_now = True
                         break
 
-                if stop_loop_now:
+                if stop_loop_now or ctrl.should_stop():
                     break
 
                 if not relay_leasing_active:
-                    break
-
-                # Chunk finished cleanly: atomically commit confirmed checked IDs + claim next chunk!
-                dev_lbl_now = _resolve_teammate_name(DEVICE_ID) or _resolve_first_name() or DEVICE_ID
-                commit_res = _s1_commit_and_claim_next(
-                    active_lease_id,
-                    chunk_confirmed_ids,
-                    session_code=session_code,
-                    next_claim={
-                        "device_id": DEVICE_ID,
-                        "device_label": dev_lbl_now,
-                        "session_code": session_code,
-                        "start_id": start_num,
-                        "end_id": end_num,
-                        "chunk_size": S1_CHUNK_SIZE,
-                        "force_recheck": force_recheck,
-                        "cursor": recheck_cursor,
-                        "ttl_sec": 900,
-                    },
-                )
-                if isinstance(commit_res, dict) and commit_res.get("ok"):
-                    add_log(
-                        f"🧠 Committed Chunk #{chunk_num} ({len(chunk_confirmed_ids)} confirmed checked -> "
-                        f"{commit_res.get('interval_count', '?')} compressed intervals)."
-                    )
-                    chunk_confirmed_ids = []
-                    active_lease_id = ""
-                    nc = commit_res.get("next_claim") if isinstance(commit_res.get("next_claim"), dict) else {}
-                    if nc.get("ok"):
-                        active_lease_id = str(nc.get("lease_id") or "")
-                        pending_chunk_ids = [int(x) for x in (nc.get("ids") or []) if int(x) > 0]
-                        skipped_global_checked = int(nc.get("skipped_checked_in_range") or skipped_global_checked)
-                        leased_by_others = int(nc.get("leased_by_others_in_range") or 0)
-                        rem_av = int(nc.get("remaining_available") or 0)
-                        total_work = max(checked_cnt + len(pending_chunk_ids) + rem_av, checked_cnt)
-                        if pending_chunk_ids:
-                            chunk_num += 1
-                            add_log(
-                                f"🤝 Claimed Chunk #{chunk_num}: {len(pending_chunk_ids)} IDs "
-                                f"({pending_chunk_ids[0]} → {pending_chunk_ids[-1]}) · Remaining: {rem_av}"
-                            )
-                            update_prog(checked_cnt, total_work, len(extracted_records), skipped_global=skipped_global_checked, leased_others=leased_by_others, chunk_num=chunk_num, force_recheck=force_recheck)
-                        else:
-                            if nc.get("waiting_for_other_leases"):
-                                add_log(f"✅ All available chunks done! ({leased_by_others} remaining IDs are actively being finished by other laptops.)")
-                            else:
-                                add_log(f"✅ Range {range_label} 100% completed across Global Checked Memory!")
-                            break
-                    else:
-                        add_log("⚠️ Next chunk claim failed — ending batch cleanly and preserving saved rows.")
+                    pending_chunk_ids = ctrl.next_local_fallback_chunk(S1_CHUNK_SIZE)
+                    if not pending_chunk_ids:
                         break
-                else:
-                    add_log("⚠️ Could not commit chunk to Cloud Relay (will release on exit). Ending batch safely.")
+                    continue
+
+                # Chunk finished cleanly: commit confirmed checked IDs + claim next sliding-window chunk!
+                pending_chunk_ids = _claim_next_sliding_chunk(commit_prev=True)
+                if not pending_chunk_ids:
                     break
 
             watchdog_stop_event.set()
@@ -4817,7 +5216,7 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
         if last_completed_num >= start_num:
             save_history_record(start_num, last_completed_num, len(extracted_records), excel_filename, batch_num=final_batch_num, date_str=final_date_str)
         with state_lock:
-            if state["stop_requested"] and run_outcome not in ("error", "crashed", "stalled"):
+            if state["stop_requested"] and run_outcome not in ("error", "crashed", "stalled", "dead_zone"):
                 run_outcome = "paused"
             state["is_running"] = False
             state["is_paused"] = False
@@ -4828,7 +5227,18 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
         if run_outcome == "crashed":
             emit_telemetry(
                 "crashed", "Crashed", range_label,
-                current=checked_cnt, total=count, saved=len(extracted_records),
+                current=checked_cnt, total=target_saved, saved=len(extracted_records),
+                current_item=last_saved_customer_id or last_current_str,
+                last_extracted_id=last_saved_customer_id or "None",
+                error_trace=error_trace, send_telegram=True,
+                session_code=session_code, recent_ids=rem_ids,
+                range_start=_final_actual_start, range_end=_final_actual_end,
+                batch_num=final_batch_num, output_filename=_fin_out_fn, batch_entry=_batch_entry_payload,
+            )
+        elif run_outcome == "dead_zone":
+            emit_telemetry(
+                "dead_zone", "Dead-Zone Stopped", range_label,
+                current=checked_cnt, total=target_saved, saved=len(extracted_records),
                 current_item=last_saved_customer_id or last_current_str,
                 last_extracted_id=last_saved_customer_id or "None",
                 error_trace=error_trace, send_telegram=True,
@@ -4839,7 +5249,7 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
         elif run_outcome == "stalled":
             emit_telemetry(
                 "stalled", "Stalled", range_label,
-                current=checked_cnt, total=count, saved=len(extracted_records),
+                current=checked_cnt, total=target_saved, saved=len(extracted_records),
                 current_item=last_saved_customer_id or last_current_str,
                 last_extracted_id=last_saved_customer_id or "None",
                 error_trace=error_trace, send_telegram=True,
@@ -4850,7 +5260,7 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
         elif run_outcome == "paused":
             emit_telemetry(
                 "stopped", "Stopped", range_label,
-                current=checked_cnt, total=count, saved=len(extracted_records),
+                current=checked_cnt, total=target_saved, saved=len(extracted_records),
                 current_item=last_saved_customer_id or last_current_str,
                 last_extracted_id=last_saved_customer_id,
                 send_telegram=True, session_code=session_code, recent_ids=rem_ids,
@@ -4860,7 +5270,7 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
         elif run_outcome == "error":
             emit_telemetry(
                 "error", "Error", range_label,
-                current=checked_cnt, total=count, saved=len(extracted_records),
+                current=checked_cnt, total=target_saved, saved=len(extracted_records),
                 current_item=last_saved_customer_id or last_current_str,
                 last_extracted_id=last_saved_customer_id,
                 error_trace=error_trace, send_telegram=True,
@@ -4871,7 +5281,7 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
         else:
             emit_telemetry(
                 "completed", "Completed", range_label,
-                current=checked_cnt, total=total_work, saved=len(extracted_records),
+                current=checked_cnt, total=target_saved, saved=len(extracted_records),
                 current_item=last_saved_customer_id or last_current_str,
                 last_extracted_id=last_saved_customer_id,
                 send_telegram=True, session_code=session_code, recent_ids=rem_ids,
@@ -5913,9 +6323,17 @@ HTML_PAGE = """<!DOCTYPE html>
         <input type="number" id="startNumInput" class="form-control" placeholder="e.g. 4170647">
       </div>
       <div class="form-group">
-        <label for="recordCountInput">Records to Check</label>
-        <input type="number" id="recordCountInput" class="form-control" value="1000" min="1" max="5000">
+        <label for="recordCountInput">Target Saved</label>
+        <input type="number" id="recordCountInput" class="form-control" value="1000" min="1" max="50000">
+        <div style="font-size:10.5px;color:var(--dim);margin-top:4px;line-height:1.3;">Keeps checking until this many valid records are saved</div>
       </div>
+    </div>
+    <div class="form-group" style="margin-top:2px;margin-bottom:8px;">
+      <label for="endIdCeilingInput" style="display:flex;justify-content:space-between;align-items:center;">
+        <span>End ID Ceiling <span style="color:var(--dim);font-weight:400;">(Optional)</span></span>
+        <span style="font-size:10px;color:var(--dim);font-weight:400;">Dead-zone stop: 2,000 empty</span>
+      </label>
+      <input type="number" id="endIdCeilingInput" class="form-control" placeholder="Leave blank for open-ended Target Saved">
     </div>
     <label style="display:flex;align-items:center;gap:8px;margin:2px 0 10px 2px;font-size:11.5px;color:var(--muted);cursor:pointer;user-select:none;">
       <input type="checkbox" id="forceRecheckToggle" style="width:15px;height:15px;accent-color:#38bdf8;cursor:pointer;">
@@ -5938,12 +6356,12 @@ HTML_PAGE = """<!DOCTYPE html>
 
     <div class="metrics-row">
       <div class="metric-box">
-        <div class="metric-k">Checked</div>
-        <div class="metric-v"><span id="mChecked">0</span> <span style="font-size:11px;color:var(--dim);font-weight:500;">/ <span id="mTotal">0</span></span></div>
+        <div class="metric-k">Saved</div>
+        <div class="metric-v good"><span id="mSaved">0</span> <span style="font-size:11px;color:var(--dim);font-weight:500;">/ <span id="mTotal">0</span></span></div>
       </div>
       <div class="metric-box">
-        <div class="metric-k">Saved</div>
-        <div class="metric-v good" id="mSaved">0</div>
+        <div class="metric-k">Checked</div>
+        <div class="metric-v" id="mChecked">0</div>
       </div>
       <div class="metric-box">
         <div class="metric-k">ETA</div>
@@ -6089,13 +6507,16 @@ function updateLiveStatusPill(data) {
   } else if (data.status_mode === 'error') {
     mode = 'error';
     text = 'Tab Crashed';
+  } else if (data.status_mode === 'dead_zone') {
+    mode = 'stalled';
+    text = 'Dead-Zone Stop';
   } else if (data.status_mode === 'stalled') {
     mode = 'stalled';
     text = 'Stalled (Stopped)';
-  } else if (p.total > 0 && p.current >= p.total) {
+  } else if (p.total > 0 && ((p.target_mode === 'saved' ? (p.saved || 0) : (p.current || 0)) >= p.total)) {
     mode = 'completed';
     text = 'Completed';
-  } else if (p.total > 0 && p.current > 0 && p.current < p.total) {
+  } else if (p.total > 0 && ((p.saved || 0) > 0 || (p.current || 0) > 0)) {
     mode = 'paused';
     text = 'Paused';
   }
@@ -6105,7 +6526,9 @@ function updateLiveStatusPill(data) {
   track.classList.toggle('active', mode === 'extracting');
 
   if (lastStatusKey === 'extracting' && mode === 'completed') {
-    showToast('Extraction completed! Excel saved.', 'success', 4000);
+    showToast('Target Saved reached! Excel saved.', 'success', 4000);
+  } else if (lastStatusKey === 'extracting' && data.status_mode === 'dead_zone') {
+    showToast(data.status_alert || 'Stopped: Dead-zone limit reached — 2,000 consecutive empty checks.', 'warn', 6000);
   } else if (lastStatusKey === 'extracting' && mode === 'error') {
     showToast(data.status_alert || 'Browser tab crashed! Partial Excel saved.', 'error', 5500);
   } else if (lastStatusKey === 'extracting' && mode === 'stalled') {
@@ -6521,25 +6944,37 @@ async function fetchStatus() {
     }
     if (data.progress) {
       const p = data.progress;
-      animateCounter('checked', 'mChecked', p.current || 0, 0);
-      animateCounter('total', 'mTotal', p.total || 0, 0);
-      animateCounter('saved', 'mSaved', p.saved || 0, 0);
-      animateCounter('pct', 'mPct', p.percent || 0, 1);
+      const savedN = Number(p.saved || 0);
+      const tgtN = Number(p.target_saved || p.total || 0);
+      const chkN = Number(p.checked != null ? p.checked : (p.current || 0));
+      const skG = Number(p.fleet_skipped != null ? p.fleet_skipped : (p.skipped_global_checked || 0));
+      const pctN = Number(p.percent || 0);
+      animateCounter('checked', 'mChecked', chkN, 0);
+      animateCounter('total', 'mTotal', tgtN, 0);
+      animateCounter('saved', 'mSaved', savedN, 0);
+      animateCounter('pct', 'mPct', pctN, 1);
       document.getElementById('mEta').textContent = p.eta || '--:--';
+      const fmtN = (n) => Number(n || 0).toLocaleString();
       document.getElementById('pText').textContent = (!data.is_running && data.status_alert)
         ? data.status_alert
-        : (p.total > 0 ? `${p.current} of ${p.total} IDs checked` : 'Ready to extract');
+        : (tgtN > 0
+            ? `Saved: ${fmtN(savedN)} / ${fmtN(tgtN)} (${pctN.toFixed(1)}%) | Checked: ${fmtN(chkN)} | Fleet Skipped: ${fmtN(skG)}`
+            : 'Ready to extract');
       const cmEl = document.getElementById('checkedMemStrip');
       if (cmEl) {
-        const skG = Number(p.skipped_global_checked || 0);
         const leO = Number(p.leased_by_others || 0);
         const chN = Number(p.chunk_num || 0);
         const fRc = Boolean(p.force_recheck);
-        if (skG > 0 || leO > 0 || chN > 0 || fRc) {
+        const cEmp = Number(p.consecutive_empty || 0);
+        const dzL = Number(p.dead_zone_limit || 2000);
+        const ceilId = Number(p.end_id_ceiling || 0);
+        if (skG > 0 || leO > 0 || chN > 0 || fRc || ceilId > 0 || cEmp >= 50) {
           const bits = [];
           if (fRc) bits.push('🔄 Force Re-check ON');
-          else if (skG > 0) bits.push(`🧠 Global Checked Auto-Skipped: ${skG}`);
-          if (leO > 0) bits.push(`🤝 Other Laptops Leased: ${leO}`);
+          else if (skG > 0) bits.push(`🧠 Fleet Skipped: ${fmtN(skG)}`);
+          if (leO > 0) bits.push(`🤝 Other Laptops: ${fmtN(leO)}`);
+          if (ceilId > 0) bits.push(`🏁 End Ceiling: ${ceilId}`);
+          if (cEmp >= 50) bits.push(`⚠️ Empty Streak: ${fmtN(cEmp)}/${fmtN(dzL)}`);
           if (chN > 0) bits.push(`Chunk #${chN}`);
           cmEl.textContent = bits.join(' · ');
           cmEl.style.display = 'block';
@@ -6547,7 +6982,7 @@ async function fetchStatus() {
           cmEl.style.display = 'none';
         }
       }
-      const frac = Math.max(0, Math.min(1, (Number(p.percent) || 0) / 100));
+      const frac = Math.max(0, Math.min(1, pctN / 100));
       document.getElementById('pBar').style.transform = `scaleX(${frac})`;
     }
     updateLiveStatusPill(data);
@@ -6667,7 +7102,9 @@ async function retryChromiumSetup() {
 
 async function startExtraction() {
   const startNum = parseInt(document.getElementById('startNumInput').value, 10);
-  const count = parseInt(document.getElementById('recordCountInput').value, 10);
+  const targetSaved = parseInt(document.getElementById('recordCountInput').value, 10);
+  const endCeilingRaw = (document.getElementById('endIdCeilingInput')?.value || '').trim();
+  const endIdCeiling = endCeilingRaw ? parseInt(endCeilingRaw, 10) : 0;
   if (!startNum || startNum <= 0) {
     if (lastId > 0) {
       document.getElementById('startNumInput').value = lastId + 1;
@@ -6677,18 +7114,35 @@ async function startExtraction() {
     document.getElementById('startNumInput').focus();
     return;
   }
+  if (!targetSaved || targetSaved <= 0) {
+    showToast('Enter a valid Target Saved count (>= 1).', 'warn', 3000);
+    document.getElementById('recordCountInput').focus();
+    return;
+  }
+  if (endIdCeiling > 0 && endIdCeiling < startNum) {
+    showToast('End ID Ceiling must be >= Starting Customer ID.', 'warn', 3500);
+    document.getElementById('endIdCeilingInput').focus();
+    return;
+  }
   const forceRecheck = Boolean(document.getElementById('forceRecheckToggle')?.checked);
   document.getElementById('startBtn').disabled = true;
   const res = await fetch('/api/start', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ start_num: startNum, count: count || 1000, force_recheck: forceRecheck })
+    body: JSON.stringify({
+      start_num: startNum,
+      target_saved: targetSaved,
+      count: targetSaved,
+      end_id_ceiling: endIdCeiling || 0,
+      force_recheck: forceRecheck
+    })
   });
   const out = await res.json();
   if (out.ok) {
-    showToast(`Started extraction from ID ${startNum} (${count || 1000} records).`, 'info', 3000);
+    const ceilTxt = endIdCeiling > 0 ? ` (End ID ceiling: ${endIdCeiling})` : '';
+    showToast(`Started from ID ${startNum} — Target Saved: ${targetSaved.toLocaleString()}${ceilTxt}.`, 'info', 3400);
   } else {
-    showToast('Could not start extraction. Check license or active run.', 'error', 3200);
+    showToast((out && out.error) || 'Could not start extraction. Check license or active run.', 'error', 3200);
   }
   fetchStatus();
 }
@@ -6961,19 +7415,38 @@ class RequestHandler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
         if self.path == "/api/start":
             if not verify_license()["valid"]:
-                self._send_json({"ok": False}, 403)
+                self._send_json({"ok": False, "error": "License invalid."}, 403)
                 return
-            start_num = int(body.get("start_num", 0))
-            count = int(body.get("count", 1))
+            start_num = int(body.get("start_num", 0) or 0)
+            target_saved = int(body.get("target_saved", body.get("count", 1)) or 0)
+            end_id_ceiling = int(body.get("end_id_ceiling", body.get("end_id", 0)) or 0)
+            dead_zone_limit = int(body.get("dead_zone_limit", DEFAULT_DEAD_ZONE_LIMIT) or DEFAULT_DEAD_ZONE_LIMIT)
             force_recheck = bool(body.get("force_recheck", False))
+            if start_num <= 0 or target_saved <= 0:
+                self._send_json({"ok": False, "error": "Invalid Starting Customer ID or Target Saved."}, 400)
+                return
+            if end_id_ceiling > 0 and end_id_ceiling < start_num:
+                self._send_json({"ok": False, "error": "End ID ceiling must be >= Starting Customer ID."}, 400)
+                return
             with state_lock:
                 if state["is_running"]:
-                    self._send_json({"ok": False})
+                    self._send_json({"ok": False, "error": "S1 extraction is already running."}, 409)
                     return
                 state["is_running"] = True
                 state["stop_requested"] = False
-            threading.Thread(target=extraction_worker, args=(start_num, count, False, force_recheck), daemon=True).start()
-            self._send_json({"ok": True, "force_recheck": force_recheck})
+            threading.Thread(
+                target=extraction_worker,
+                args=(start_num, target_saved, False, force_recheck, end_id_ceiling, dead_zone_limit),
+                daemon=True,
+            ).start()
+            self._send_json({
+                "ok": True,
+                "start_num": start_num,
+                "target_saved": target_saved,
+                "end_id_ceiling": end_id_ceiling,
+                "dead_zone_limit": dead_zone_limit,
+                "force_recheck": force_recheck,
+            })
         elif self.path == "/api/stop":
             with state_lock:
                 state["stop_requested"] = True
