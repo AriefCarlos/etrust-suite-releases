@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 import os
+import gc
 import re
 import sys
 import time
@@ -12,6 +13,7 @@ import ssl
 import atexit
 import random
 import socket
+import http.client
 import shutil
 import zipfile
 import tempfile
@@ -24,10 +26,11 @@ import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from pathlib import Path
 from email.parser import BytesParser
 from email.policy import default as email_default
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 
@@ -306,7 +309,7 @@ state = {
     "status_alert": "",
     "last_skip_message": "",
     "logs": ["[System] Ready. Upload an Excel sheet to begin."],
-    "progress": {"current": 0, "total": 0, "percent": 0, "eta": "Waiting to start..."},
+    "progress": {"current": 0, "total": 0, "saved": 0, "enriched": 0, "percent": 0, "eta": "Waiting to start...", "eta_seconds": None, "eta_finish_time": "", "eta_label": ""},
     "uploaded_filename": None,
     "display_filename": None,
     "current_output_file": None,
@@ -1058,16 +1061,59 @@ def apply_engine_update(download_url="", new_version=""):
         _, err_msg = _classify_update_error(e, action="Update install")
         return {"ok": False, "error": err_msg}
 
+class _IPv4HTTPSConnection(http.client.HTTPSConnection):
+    """Prefer IPv4 (AF_INET) before IPv6 so broken Wi-Fi IPv6 routes never add 10.7s stalls."""
+    def connect(self):
+        addr_list = []
+        try:
+            addr_list = socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_STREAM)
+        except socket.gaierror:
+            addr_list = []
+        if not addr_list:
+            addr_list = socket.getaddrinfo(self.host, self.port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+        last_err = None
+        sock = None
+        for af, socktype, proto, _canon, sa in addr_list:
+            s = None
+            try:
+                s = socket.socket(af, socktype, proto)
+                if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                    s.settimeout(self.timeout)
+                if self.source_address:
+                    s.bind(self.source_address)
+                s.connect(sa)
+                sock = s
+                break
+            except OSError as exc:
+                last_err = exc
+                if s is not None:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+        if sock is None:
+            raise last_err or OSError(f"Could not connect to {self.host}:{self.port}")
+        self.sock = sock
+        server_hostname = self._tunnel_host if self._tunnel_host else self.host
+        if self._tunnel_host:
+            self._tunnel()
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+
+class _IPv4HTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(
+            _IPv4HTTPSConnection,
+            req,
+            context=self._context,
+            check_hostname=self._check_hostname,
+        )
+
 _telemetry_err_ts = {}
 _client_dup_notified = {}
 _ssl_ctx_default = _build_ssl_context()
-_http_opener = (
-    urllib.request.build_opener(
-        urllib.request.HTTPRedirectHandler(),
-        urllib.request.HTTPSHandler(context=_ssl_ctx_default),
-    )
-    if _ssl_ctx_default is not None
-    else urllib.request.build_opener(urllib.request.HTTPRedirectHandler())
+_http_opener = urllib.request.build_opener(
+    urllib.request.HTTPRedirectHandler(),
+    _IPv4HTTPSHandler(context=_ssl_ctx_default),
 )
 
 def _log_telemetry_error(label, err):
@@ -1375,6 +1421,34 @@ def _format_telegram_html(payload):
     lines.append(f"🕒 <i>{_html.escape(payload.get('timestamp', ''))}</i>")
     return "\n".join(lines)
 
+_MYT_TZ = timezone(timedelta(hours=8))
+
+def _compute_s2_rolling_eta(samples, remaining, min_samples=4):
+    """Compute rolling ETA from the last 15-20 actively processed S2 rows."""
+    rem = max(0, int(remaining or 0))
+    if rem <= 0:
+        return {"eta_seconds": 0, "eta_finish_time": "", "eta_label": "", "eta": "Completed!"}
+    if len(samples) < min_samples:
+        return {"eta_seconds": None, "eta_finish_time": "", "eta_label": "calculating...", "eta": "calculating..."}
+    avg_sec = max(0.15, sum(samples) / float(len(samples)))
+    eta_sec = max(1, int(round(avg_sec * rem)))
+    fin_hhmm = (datetime.now(_MYT_TZ) + timedelta(seconds=eta_sec)).strftime("%H:%M")
+    total_min = max(1, int(round(eta_sec / 60.0)))
+    if total_min >= 60:
+        hrs, mins = divmod(total_min, 60)
+        dur_txt = f"~{hrs}h {mins:02d}m" if mins > 0 else f"~{hrs}h 00m"
+    else:
+        dur_txt = f"~{total_min}m"
+    eta_lbl = f"{dur_txt} (finish ~{fin_hhmm})"
+    eta_ui = f"{eta_sec // 60}m {eta_sec % 60:02d}s remaining" if eta_sec >= 60 else f"{eta_sec}s remaining"
+    return {
+        "eta_seconds": eta_sec,
+        "eta_finish_time": fin_hhmm,
+        "eta_label": eta_lbl,
+        "eta": eta_ui,
+    }
+
+
 def emit_telemetry(event, status, target_label, current=0, total=0, saved=0, current_item="", error_trace="", send_telegram=True, session_code="", recent_ids=None, output_filename="", is_partial=False):
     batch_copy = list(recent_ids) if recent_ids else []
     def _worker():
@@ -1384,6 +1458,9 @@ def emit_telemetry(event, status, target_label, current=0, total=0, saved=0, cur
                 return
             ver_info = _load_version_info()
             resolved_nm = _resolve_teammate_name(DEVICE_ID)
+            with state_lock:
+                _p_snap = dict(state.get("progress") or {})
+            _is_active_ev = str(event or "").lower() in ("started", "heartbeat", "resumed", "paused") or str(status or "").lower() in ("running", "paused")
             payload = {
                 "action": "telemetry",
                 "relay_secret": cfg.get("relay_secret") or DEFAULT_RELAY_SECRET,
@@ -1405,6 +1482,9 @@ def emit_telemetry(event, status, target_label, current=0, total=0, saved=0, cur
                 "saved_count": int(saved or 0),
                 "current_id": str(current_item or ""),
                 "current_item": str(current_item or ""),
+                "eta_seconds": _p_snap.get("eta_seconds") if _is_active_ev else None,
+                "eta_finish_time": str(_p_snap.get("eta_finish_time") or "") if _is_active_ev else "",
+                "eta_label": str(_p_snap.get("eta_label") or "") if _is_active_ev else "",
                 "recent_ids": batch_copy,
                 "error": str(error_trace or ""),
                 "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -2466,6 +2546,8 @@ def claim_and_queue_cloud_s2(batch_keys=None, teammate_name="", today_only=False
     is_own_lap = _is_owner_laptop()
     if not is_own_lap:
         teammate_name = ""
+    eff_lim = max(1, min(2000, int(limit or 500)))
+    req_ttl = 5400 if eff_lim > 1500 else (4500 if eff_lim > 1000 else (3600 if eff_lim > 500 else 2700))
     dev_lbl = _resolve_teammate_name(DEVICE_ID) or _resolve_first_name() or DEVICE_ID
     payload = {
         "action": "s2_cloud_claim",
@@ -2475,15 +2557,15 @@ def claim_and_queue_cloud_s2(batch_keys=None, teammate_name="", today_only=False
         "device_label": dev_lbl,
         "sheet_id": DEFAULT_MASTER_SHEET_ID,
         "today_only": bool(today_only),
-        "limit": max(1, min(1000, int(limit or 500))),
-        "ttl_sec": 2700,
+        "limit": eff_lim,
+        "ttl_sec": req_ttl,
     }
     if batch_keys:
         payload["batch_keys"] = list(batch_keys)
     if is_own_lap and teammate_name:
         payload["teammate_name"] = str(teammate_name).strip()
 
-    res = _post_json_safe(cloud_url, payload, timeout=35.0, log_errors=False, retries=1)
+    res = _post_json_safe(cloud_url, payload, timeout=50.0, log_errors=False, retries=1)
     if not (isinstance(res, dict) and res.get("ok")):
         return {"ok": False, "error": str((res or {}).get("error") or "Cloud claim failed.")}
 
@@ -2551,17 +2633,138 @@ def claim_and_queue_cloud_s2(batch_keys=None, teammate_name="", today_only=False
         state["cloud_claim_cids"] = list(cids_claimed)
         state["cloud_claim_token"] = str(res.get("claim_token") or "")
 
-    add_log(f"☁️ Claimed & queued {len(df_cloud)} unenriched rows from EXTRACTED CD MASTER ({q_lbl}; 45m multi-laptop lock active).")
+    eff_ttl_sec = int(res.get("ttl_sec") or req_ttl)
+    eff_ttl_min = max(1, int(round(eff_ttl_sec / 60.0)))
+    add_log(f"☁️ Claimed & queued {len(df_cloud)} unenriched rows from EXTRACTED CD MASTER ({q_lbl}; {eff_ttl_min}m multi-laptop lock active).")
     return {
         "ok": True,
         "label": q_lbl,
         "expected_output": exp_out,
         "pending_rows": len(df_cloud),
         "claimed_count": len(df_cloud),
+        "ttl_sec": eff_ttl_sec,
         "skipped_already_claimed": int(res.get("skipped_already_claimed") or 0),
         "claim_token": str(res.get("claim_token") or ""),
         "batches": batch_labels_seen,
     }
+
+_fleet_sync_lock = threading.Lock()
+_fleet_enriched_cids = set()
+_fleet_dup_cids = set()
+_fleet_claimed_cids = set()
+_fleet_sync_last_ts = [0.0]
+_fleet_sync_in_flight = [False]
+
+def _check_local_s3_registry_dups(items_list):
+    """Instant (<2ms) defense-in-depth check against Main MacBook S3's full 56k+ extracted_registry.json."""
+    if not items_list or not _is_owner_laptop():
+        return {}
+    try:
+        res = _post_json_safe(
+            "http://127.0.0.1:8777/api/s2_check_local_registry",
+            {"device_id": DEVICE_ID, "items": items_list[:5000]},
+            timeout=2.0,
+            log_errors=False,
+            retries=0,
+        )
+        if isinstance(res, dict) and res.get("ok") and isinstance(res.get("hits"), dict):
+            return res["hits"]
+    except Exception:
+        pass
+    return {}
+
+def precheck_and_claim_fleet_s2(items_list, claim_fresh=True, check_other_extracted=False):
+    """Before S2 opens/scrapes rows from an S1 Excel file, check every Customer ID & Order Number against:
+    1. Fleet Relay v2.4.0 ('SHEET ', 'S2', 'Colored Rows', 'Duplicates', persistent Drive ETrust_S2_Enriched_Index.json,
+       active ETrust_S2_Claims.json, and fleet extracted_registry + optional other-laptop S1 extracted ownership).
+    2. Local S3 full extracted_registry.json (instant <2ms check on Main MacBook).
+    Skips any ID/Order already enriched, duplicated, or claimed/processed by another laptop."""
+    cfg = _load_telemetry_config()
+    cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
+    if not items_list:
+        return {"ok": False, "error": "Empty list."}
+    local_s3_hits = _check_local_s3_registry_dups(items_list)
+    if not cloud_url.startswith(("http://", "https://")):
+        if local_s3_hits:
+            return {"ok": True, "fallback": True, "skip_enriched": {}, "skip_claimed": local_s3_hits, "fresh_cids": []}
+        return {"ok": False, "error": "Cloud Relay unavailable."}
+    dev_lbl = _resolve_teammate_name(DEVICE_ID) or _resolve_first_name() or DEVICE_ID
+    eff_n = len(items_list)
+    req_ttl = 5400 if eff_n > 1500 else (4500 if eff_n > 1000 else (3600 if eff_n > 500 else 2700))
+    payload = {
+        "action": "s2_precheck_and_claim",
+        "relay_secret": cfg.get("relay_secret") or DEFAULT_RELAY_SECRET,
+        "device_id": DEVICE_ID,
+        "hwid": DEVICE_ID,
+        "device_label": dev_lbl,
+        "sheet_id": DEFAULT_MASTER_SHEET_ID,
+        "claim_fresh": bool(claim_fresh),
+        "check_other_extracted": bool(check_other_extracted),
+        "ttl_sec": req_ttl,
+        "items": items_list[:5000],
+    }
+    res = _post_json_safe(cloud_url, payload, timeout=35.0, log_errors=False, retries=2)
+    if isinstance(res, dict) and res.get("ok"):
+        skip_en = dict(res.get("skip_enriched") or {})
+        skip_cl = dict(res.get("skip_claimed") or {})
+        fresh_c = list(res.get("fresh_cids") or [])
+        if local_s3_hits:
+            for hc, hinfo in local_s3_hits.items():
+                if hc not in skip_en and hc not in skip_cl:
+                    skip_cl[hc] = hinfo
+            fresh_c = [fc for fc in fresh_c if fc not in skip_cl and fc not in skip_en]
+        with _fleet_sync_lock:
+            _fleet_enriched_cids.update(skip_en.keys())
+            for sck, scv in skip_cl.items():
+                if isinstance(scv, dict) and scv.get("reason") in ("fleet_duplicate_tab", "s3_local_s2_registry", "processed_in_fleet_registry"):
+                    _fleet_dup_cids.add(sck)
+                else:
+                    _fleet_claimed_cids.add(sck)
+        res = dict(res)
+        res["skip_enriched"] = skip_en
+        res["skip_claimed"] = skip_cl
+        res["fresh_cids"] = fresh_c
+        return res
+
+    # Fallback if relay is still on an older deployment without s2_precheck_and_claim:
+    # check GET ?action=fleet extracted_registry for S2 IDs already processed by another laptop.
+    try:
+        sep = "&" if "?" in cloud_url else "?"
+        fl_res = _get_json_safe(f"{cloud_url}{sep}action=fleet", timeout=15.0)
+        if isinstance(fl_res, dict) and fl_res.get("ok"):
+            reg = fl_res.get("extracted_registry") if isinstance(fl_res.get("extracted_registry"), dict) else {}
+            my_id = str(DEVICE_ID or "").strip().upper()
+            skip_claimed = {}
+            fresh_cids = []
+            for it in items_list:
+                cid = str(it.get("cid") or "").strip() if isinstance(it, dict) else str(it or "").strip()
+                ord_no = str(it.get("order_no") or "").strip() if isinstance(it, dict) else ""
+                if not cid:
+                    continue
+                hit = reg.get(f"S2:ID:{cid}") or (reg.get(f"S2:ORDER:{ord_no}") if ord_no else None)
+                if isinstance(hit, dict) and str(hit.get("device_id") or "").strip().upper() not in ("", my_id):
+                    skip_claimed[cid] = {
+                        "by_device": str(hit.get("device_id") or ""),
+                        "by_label": str(hit.get("teammate_name") or hit.get("device_id") or "Other Laptop"),
+                        "reason": "processed_in_fleet_registry",
+                    }
+                else:
+                    fresh_cids.append(cid)
+            return {
+                "ok": True,
+                "fallback": True,
+                "checked_count": len(items_list),
+                "skipped_enriched_count": 0,
+                "skipped_claimed_count": len(skip_claimed),
+                "skipped_total": len(skip_claimed),
+                "claimed_count": 0,
+                "skip_enriched": {},
+                "skip_claimed": skip_claimed,
+                "fresh_cids": fresh_cids,
+            }
+    except Exception:
+        pass
+    return {"ok": False, "error": str((res or {}).get("error") or "Fleet pre-check failed.")}
 
 def release_cloud_s2_claims(cids=None):
     with state_lock:
@@ -2828,41 +3031,164 @@ def _warm_s1_caches_background():
     finally:
         _s1_cache_ready[0] = True
 
+def sync_fleet_enriched_sets_once(force=False):
+    """Non-blocking privacy-preserving live Fleet sync for S2 UI (Owner + Teammates like ALEP).
+    Sends ONLY this laptop's own local unenriched [cid, order_no] pairs to Relay v2.4.0 s2_fleet_enriched_sync
+    so ALEP and Owner S2 UIs always reflect live fleet enrichments & duplicates in real time."""
+    now_t = time.time()
+    with _fleet_sync_lock:
+        if _fleet_sync_in_flight[0]:
+            return False
+        if not force and (now_t - _fleet_sync_last_ts[0]) < 25.0:
+            return False
+        _fleet_sync_in_flight[0] = True
+    try:
+        cfg = _load_telemetry_config()
+        cloud_url = (cfg.get("cloud_webhook_url") or "").strip()
+        if not cloud_url.startswith(("http://", "https://")):
+            return False
+        enriched_keys = _get_enriched_keys_fast()
+        exports = list_s1_exports(limit=100)
+        q_items = []
+        seen_q = set()
+        row_meta_by_cid = {}
+        for exp in exports:
+            rows = _read_s1_file_rows_cached(exp["path"])
+            for r in rows:
+                if r["has_phone"] or r["key"] in enriched_keys:
+                    continue
+                cid_s = str(r.get("customer_id") or "").strip()
+                if not cid_s or cid_s in seen_q:
+                    continue
+                seen_q.add(cid_s)
+                ord_s = str(r.get("order_no") or "").strip()
+                q_items.append([cid_s, ord_s])
+                if _is_owner_laptop():
+                    row_meta_by_cid[cid_s] = (r, exp["filename"])
+                if len(q_items) >= 9500:
+                    break
+            if len(q_items) >= 9500:
+                break
+        if not q_items:
+            with _fleet_sync_lock:
+                _fleet_sync_last_ts[0] = time.time()
+            return True
+        res = _post_json_safe(
+            cloud_url,
+            {
+                "action": "s2_fleet_enriched_sync",
+                "relay_secret": cfg.get("relay_secret") or DEFAULT_RELAY_SECRET,
+                "device_id": DEVICE_ID,
+                "hwid": DEVICE_ID,
+                "sheet_id": DEFAULT_MASTER_SHEET_ID,
+                "items": q_items,
+            },
+            timeout=45.0,
+            log_errors=False,
+            retries=0,
+        )
+        if isinstance(res, dict) and res.get("ok"):
+            en_list = set(str(x) for x in (res.get("enriched_cids") or []) if x)
+            dp_list = set(str(x) for x in (res.get("dup_cids") or []) if x)
+            cl_list = set(str(x) for x in (res.get("claimed_cids") or []) if x)
+            with _fleet_sync_lock:
+                _fleet_enriched_cids.update(en_list)
+                _fleet_dup_cids.update(dp_list)
+                _fleet_claimed_cids.clear()
+                _fleet_claimed_cids.update(cl_list)
+                _fleet_sync_last_ts[0] = time.time()
+            # On Owner laptops, also absorb returned phones into local ledger so counts stay warm offline too
+            phones_map = res.get("enriched_phones") if (_is_owner_laptop() and isinstance(res.get("enriched_phones"), dict)) else {}
+            if phones_map:
+                for pcid, pair in phones_map.items():
+                    if not isinstance(pair, (list, tuple)) or len(pair) < 2:
+                        continue
+                    t1_f = _normalize_malaysian_phone(pair[0]) if _is_real_enriched_phone(pair[0]) else ""
+                    t2_f = _normalize_malaysian_phone(pair[1]) if _is_real_enriched_phone(pair[1]) else ""
+                    if _has_enriched_phone(t1_f, t2_f) and pcid in row_meta_by_cid:
+                        rm, rfn = row_meta_by_cid[pcid]
+                        mark_row_enriched(
+                            rm["customer_id"], rm["order_no"], rm["customer_name"], rm["nric"], rm["product"],
+                            t1_f, t2_f, source_file=rfn, row_date=rm.get("date", ""), row_batch=rm.get("batch", ""),
+                        )
+            return True
+    except Exception:
+        pass
+    finally:
+        with _fleet_sync_lock:
+            _fleet_sync_in_flight[0] = False
+    return False
+
+def _fleet_enriched_sync_background_loop():
+    """Keep local S2 remaining counts synced with the fleet on startup & periodically (non-blocking)."""
+    for _ in range(30):
+        if _s1_cache_ready[0]:
+            break
+        time.sleep(0.5)
+    while True:
+        try:
+            with state_lock:
+                running_now = bool(state.get("is_running"))
+            if not running_now:
+                sync_fleet_enriched_sets_once(force=True)
+                time.sleep(45.0)
+            else:
+                time.sleep(15.0)
+        except Exception:
+            time.sleep(45.0)
+
 def compute_enrichment_summary():
+    """Unified Single Source of Truth formula across Owner & Teammate S2 UIs:
+    Remaining = Total Unique Rows in Batch - Already Enriched (local OR ANY laptop in fleet) - Fleet Duplicates."""
     enriched_keys = _get_enriched_keys_fast()
+    with _fleet_sync_lock:
+        fl_en = set(_fleet_enriched_cids)
+        fl_dup = set(_fleet_dup_cids)
+        fl_sync_ts = float(_fleet_sync_last_ts[0])
     exports = list_s1_exports(limit=100)
     unique_unenriched = set()
     batches_out = []
     batches_with_un = 0
     for exp in exports:
         rows = _read_s1_file_rows_cached(exp["path"])
-        tot = len(rows)
+        seen_in_batch = set()
+        tot_unique = 0
         en_cnt = 0
+        dup_cnt = 0
         for r in rows:
-            if r["has_phone"] or r["key"] in enriched_keys:
+            rk = r["key"]
+            cid_s = str(r.get("customer_id") or "").strip()
+            if rk in seen_in_batch:
+                continue
+            seen_in_batch.add(rk)
+            tot_unique += 1
+            if r["has_phone"] or (rk in enriched_keys) or (cid_s and cid_s in fl_en):
                 en_cnt += 1
+            elif cid_s and cid_s in fl_dup:
+                dup_cnt += 1
             else:
-                unique_unenriched.add(r["key"])
-        un_cnt = max(0, tot - en_cnt)
+                unique_unenriched.add(rk)
+        un_cnt = max(0, tot_unique - en_cnt - dup_cnt)
         if un_cnt > 0:
             batches_with_un += 1
-        if tot == 0 or en_cnt >= tot:
+        if tot_unique == 0 or un_cnt == 0:
             st = "ENRICHED"
-            badge = "🟢 ENRICHED"
-        elif en_cnt == 0:
+            badge = "🟢 ENRICHED (0 left)"
+        elif (en_cnt + dup_cnt) == 0:
             st = "UNENRICHED"
-            badge = "🟠 UNENRICHED"
+            badge = f"🟠 {un_cnt} left"
         else:
             st = "PARTIAL"
-            badge = f"🟡 PARTIAL ({en_cnt}/{tot})"
+            badge = f"🟡 {un_cnt} left ({en_cnt}/{tot_unique})"
         inf_d, inf_b = _infer_date_batch_from_filename(exp["filename"])
         item = dict(exp)
         item.update({
             "date": inf_d or str(exp.get("modified") or "")[:10],
             "batch_label": inf_b,
             "owner_hint": _infer_owner_from_filename(exp["filename"]),
-            "total_rows": tot,
+            "total_rows": tot_unique,
             "enriched_rows": en_cnt,
+            "fleet_dup_rows": dup_cnt,
             "unenriched_rows": un_cnt,
             "status": st,
             "badge": badge,
@@ -2871,15 +3197,20 @@ def compute_enrichment_summary():
     return {
         "ok": True,
         "cache_ready": _s1_cache_ready[0],
+        "fleet_synced": fl_sync_ts > 0,
+        "fleet_synced_at": fl_sync_ts,
         "total_unenriched_rows": len(unique_unenriched),
         "batches_with_unenriched": batches_with_un,
-        "total_enriched_rows": len(enriched_keys),
+        "total_enriched_rows": len(enriched_keys) + len(fl_en - enriched_keys),
         "batches": batches_out,
     }
 
 def build_combined_unenriched_df(selected_paths=None):
-    """Merge & deduplicate all UNENRICHED rows across selected_paths (direct O(k) fast path) or all cached S1 batches."""
+    """Merge & deduplicate all UNENRICHED rows across selected_paths using the exact same unified fleet formula."""
     enriched_keys = _get_enriched_keys_fast()
+    with _fleet_sync_lock:
+        fl_en = set(_fleet_enriched_cids)
+        fl_dup = set(_fleet_dup_cids)
 
     chosen = []
     if selected_paths:
@@ -2913,7 +3244,8 @@ def build_combined_unenriched_df(selected_paths=None):
         rows = _read_s1_file_rows_cached(exp["path"])
         added_here = 0
         for r in rows:
-            if r["has_phone"] or r["key"] in enriched_keys or r["key"] in seen_keys:
+            cid_s = str(r.get("customer_id") or "").strip()
+            if r["has_phone"] or r["key"] in enriched_keys or r["key"] in seen_keys or (cid_s and (cid_s in fl_en or cid_s in fl_dup)):
                 continue
             seen_keys.add(r["key"])
             merged_rows.append([
@@ -3561,6 +3893,18 @@ def single_physical_click(page, label_text, sidebar_only=False):
             pass
     return False
 
+def _is_ignorable_etrust_helper_text(raw_text):
+    """Filter static eTrust search-box helper hints (e.g. \"No contain '-','_','/',space\") that are NOT errors/blocks."""
+    s = re.sub(r"\s+", " ", str(raw_text or "")).strip().lower()
+    if not s:
+        return True
+    if "no contain" in s or "not contain" in s:
+        if any(tok in s for tok in ("'-'", "'_'", "'/'", "space", "symbol", "special", "hyphen", "dash")):
+            return True
+    if re.search(r"(?:no|not)\s*contain\s*['\"`\-_,/\s]+space", s):
+        return True
+    return False
+
 def _clean_screen_text(raw_text, max_len=220):
     """Normalize captured DOM/modal/dialog text into a crisp single-line diagnostic string."""
     s = str(raw_text or "").replace("\r", "\n")
@@ -3573,12 +3917,16 @@ def _clean_screen_text(raw_text, max_len=220):
         tu = t.upper()
         if tu in ("OK", "CANCEL", "CLOSE", "X", "×", "✕", "✖", "YES", "NO", "CONFIRM"):
             continue
+        if _is_ignorable_etrust_helper_text(t):
+            continue
         if t.lower() in seen:
             continue
         seen.add(t.lower())
         parts.append(t)
     joined = " — ".join(parts)
     joined = re.sub(r"\s+", " ", joined).strip()
+    if _is_ignorable_etrust_helper_text(joined):
+        return ""
     if len(joined) > max_len:
         joined = joined[: max_len - 1].rstrip() + "…"
     return joined
@@ -3886,6 +4234,8 @@ def capture_dom_screen_text(page, fallback_reason="Page timeout", recent_texts=N
                         if (!t || t.length < 3 || t.length > 500) return;
                         const low = t.toLowerCase();
                         if (['ok', 'cancel', 'close', 'new', 'confirm', 'search', 'reset'].includes(low)) return;
+                        // Ignore static eTrust NRIC/search-box helper hint ("No contain '-','_','/',space")
+                        if ((low.includes('no contain') || low.includes('not contain')) && (low.includes('space') || low.includes("'-'") || low.includes("'_'") || low.includes("'/'"))) return;
                         out.push({ prio, text: t });
                     };
                     const extractTitleAndBody = (el) => {
@@ -4459,6 +4809,52 @@ class _S2StallWatchdogStop(Exception):
 class _S2SkipLimitStop(Exception):
     pass
 
+class _S2TabCrashError(Exception):
+    pass
+
+def _is_s2_crash_exception(exc):
+    cls_name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    if "targetclosed" in cls_name or "target closed" in msg:
+        return True
+    crash_tokens = (
+        "crashed",
+        "target closed",
+        "page closed",
+        "page crashed",
+        "session closed",
+        "inspected target",
+        "browser has been closed",
+        "context or browser has been closed",
+        "execution context was destroyed",
+        "frame was detached",
+        "aw, snap",
+        "status_breakpoint",
+        "status_access_violation",
+        "out of memory",
+        "connection closed",
+        "renderer",
+    )
+    return any(tok in msg for tok in crash_tokens)
+
+def _is_s2_page_crashed(page, crash_event=None):
+    try:
+        if crash_event is not None and crash_event.is_set():
+            return True
+        if page is None or page.is_closed():
+            return True
+        probe = page.evaluate(
+            "() => ((document.title || '') + ' ' + ((document.body && document.body.innerText) ? document.body.innerText.slice(0, 400) : '')).toLowerCase()",
+            timeout=2500,
+        )
+        if any(k in probe for k in ("aw, snap", "something went wrong while displaying this webpage", "error code: out of memory")):
+            return True
+        return False
+    except Exception as e:
+        if _is_s2_crash_exception(e):
+            return True
+        return False
+
 def extraction_worker(filepath=None, queued_df=None, queue_label="", source_filenames=None):
     caffeinate_proc = None
     output_filepath = ""
@@ -4541,8 +4937,90 @@ def extraction_worker(filepath=None, queued_df=None, queue_label="", source_file
                 pending_indices.append(idx)
 
         already_done = total_rows - len(pending_indices)
+        skipped_fleet_dups = 0
+        skipped_fleet_enriched = 0
+        skipped_fleet_claimed = 0
+        fleet_precheck_done = False
+
+        with state_lock:
+            _is_cloud_claimed_batch = bool(state.get("cloud_claim_token"))
+
+        def _apply_fleet_precheck_to_pending():
+            nonlocal pending_indices, already_done, current_done, skipped_fleet_dups, skipped_fleet_enriched, skipped_fleet_claimed, fleet_precheck_done
+            if not pending_indices:
+                fleet_precheck_done = True
+                return
+            pre_items = []
+            for _pi in pending_indices:
+                _c = str(df.iloc[_pi, 0]).strip() if len(df.columns) > 0 else ""
+                _o = str(df.iloc[_pi, 1]).strip() if len(df.columns) > 1 else ""
+                if _c:
+                    pre_items.append({"cid": _c, "order_no": _o})
+            if not pre_items:
+                fleet_precheck_done = True
+                return
+            pre_res = precheck_and_claim_fleet_s2(
+                pre_items,
+                claim_fresh=True,
+                check_other_extracted=(not _is_cloud_claimed_batch),
+            )
+            if not (isinstance(pre_res, dict) and pre_res.get("ok")):
+                add_log(f"⚠️ Fleet Pre-Check skipped ({str((pre_res or {}).get('error') or 'offline/timeout')[:80]}) — will retry after login.")
+                return
+            fleet_precheck_done = True
+            skip_en = pre_res.get("skip_enriched") if isinstance(pre_res.get("skip_enriched"), dict) else {}
+            skip_cl = pre_res.get("skip_claimed") if isinstance(pre_res.get("skip_claimed"), dict) else {}
+            fresh_claimed = pre_res.get("fresh_cids") if isinstance(pre_res.get("fresh_cids"), list) else []
+            if fresh_claimed and not pre_res.get("fallback"):
+                with state_lock:
+                    cur_cl = list(state.get("cloud_claim_cids") or [])
+                    seen_cl = set(cur_cl)
+                    for fc in fresh_claimed:
+                        if fc and fc not in seen_cl:
+                            cur_cl.append(fc)
+                            seen_cl.add(fc)
+                    state["cloud_claim_cids"] = cur_cl
+
+            filtered = []
+            for _pi in pending_indices:
+                _c = str(df.iloc[_pi, 0]).strip() if len(df.columns) > 0 else ""
+                if _c and _c in skip_en:
+                    skipped_fleet_dups += 1
+                    skipped_fleet_enriched += 1
+                    en_info = skip_en.get(_c) if isinstance(skip_en.get(_c), dict) else {}
+                    t1_f = _normalize_malaysian_phone(en_info.get("tel1", "")) if _is_real_enriched_phone(en_info.get("tel1", "")) else ""
+                    t2_f = _normalize_malaysian_phone(en_info.get("tel2", "")) if _is_real_enriched_phone(en_info.get("tel2", "")) else ""
+                    # Sync already-enriched phone into local ledger (keeping df blank so we never re-push duplicates!)
+                    if _is_owner_laptop() and _has_enriched_phone(t1_f, t2_f):
+                        mark_row_enriched(
+                            df.iloc[_pi, 0], df.iloc[_pi, 1], df.iloc[_pi, 2], df.iloc[_pi, 3], df.iloc[_pi, 4],
+                            t1_f, t2_f, source_file=file_label,
+                            row_date=(df.iloc[_pi, 7] if len(df.columns) > 7 else ""),
+                            row_batch=(df.iloc[_pi, 8] if len(df.columns) > 8 else ""),
+                        )
+                    continue
+                if _c and _c in skip_cl:
+                    skipped_fleet_dups += 1
+                    skipped_fleet_claimed += 1
+                    continue
+                filtered.append(_pi)
+
+            pending_indices = filtered
+            already_done = total_rows - len(pending_indices)
+            current_done = already_done
+            if skipped_fleet_dups > 0:
+                add_log(
+                    f"🧠 Fleet Pre-Check: Auto-skipped {skipped_fleet_dups} fleet duplicates "
+                    f"({skipped_fleet_enriched} already enriched in fleet, {skipped_fleet_claimed} claimed/processed by another laptop). "
+                    f"{len(pending_indices)} fresh row(s) claimed & ready."
+                )
+            else:
+                add_log(f"🧠 Fleet Pre-Check: 0 fleet duplicates — {len(pending_indices)} fresh row(s) claimed for this laptop.")
+
+        _apply_fleet_precheck_to_pending()
         current_done = already_done
-        add_log(f"Loaded Queue ({file_label}): {total_rows} total rows ({already_done} already enriched, {len(pending_indices)} pending).")
+        fleet_skip_log_bit = f", Auto-skipped {skipped_fleet_dups} fleet duplicates" if skipped_fleet_dups > 0 else ""
+        add_log(f"Loaded Queue ({file_label}): {total_rows} total rows ({already_done} skipped/enriched{fleet_skip_log_bit}, {len(pending_indices)} pending).")
         emit_telemetry("started", "Running", file_label, current=already_done, total=total_rows, saved=0, current_item="", send_telegram=True, session_code=session_code)
 
         _hb_stop_event = threading.Event()
@@ -4584,15 +5062,30 @@ def extraction_worker(filepath=None, queued_df=None, queue_label="", source_file
             state["progress"] = {
                 "current": already_done,
                 "total": total_rows,
+                "saved": saved_in_session,
+                "enriched": already_done + saved_in_session,
+                "skipped_fleet_dups": skipped_fleet_dups,
                 "percent": int((already_done / max(1, total_rows)) * 100),
-                "eta": "Waiting for e-Trust login..."
+                "eta": "Waiting for e-Trust login...",
+                "eta_seconds": None,
+                "eta_finish_time": "",
+                "eta_label": "calculating...",
             }
 
         if not pending_indices:
             fp_fin, fn_fin, cnt_fin = _finalize_now(open_file=True)
-            add_log(f"All rows in this queue are already enriched! Saved {fn_fin or 'S2 output'} ({cnt_fin} rows).")
-            with state_lock:
-                state["is_running"] = False
+            if skipped_fleet_dups > 0:
+                done_msg = f"Auto-skipped {skipped_fleet_dups} fleet duplicates — all rows in this queue are already enriched/claimed by the fleet (0 browser queries needed)."
+                add_log(f"✅ {done_msg}")
+                with state_lock:
+                    state["status_mode"] = "completed"
+                    state["status_alert"] = done_msg
+                    state["is_running"] = False
+            else:
+                add_log(f"All rows in this queue are already enriched! Saved {fn_fin or 'S2 output'} ({cnt_fin} rows).")
+                with state_lock:
+                    state["is_running"] = False
+            play_ding()
             return
 
         with sync_playwright() as p:
@@ -4600,6 +5093,11 @@ def extraction_worker(filepath=None, queued_df=None, queue_label="", source_file
             _launch_args = [
                 "--window-position=510,0",
                 "--window-size=930,900",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--disable-renderer-backgrounding",
                 "--disable-blink-features=AutomationControlled"
             ]
             _ctx_kwargs = {"no_viewport": True}
@@ -4612,6 +5110,11 @@ def extraction_worker(filepath=None, queued_df=None, queue_label="", source_file
             context = browser.new_context(**_ctx_kwargs)
             page = context.new_page()
             page.set_default_timeout(15000)
+            page_crashed_event = threading.Event()
+            try:
+                page.on("crash", lambda *_: page_crashed_event.set())
+            except Exception:
+                pass
 
             # Universal native browser alert()/confirm()/prompt() auto-handler
             _native_dialog_lock = threading.Lock()
@@ -4730,19 +5233,156 @@ def extraction_worker(filepath=None, queued_df=None, queue_label="", source_file
                         f"Auto-stopped & saved partial Excel ({output_filename}) with {saved_in_session} enriched rows."
                     )
 
+            def _check_s2_crash(row_lbl):
+                if page_crashed_event.is_set() or _is_s2_page_crashed(page, page_crashed_event):
+                    raise _S2TabCrashError(f"Browser tab crashed (Aw, Snap! / Frame detached) at {row_lbl}.")
+
+            def _open_fresh_ekeyin_page(ctx, old_pg, crash_ev, dialog_cb, reason="periodic RAM recycle"):
+                """Open a fresh Playwright page inside the SAME authenticated context (zero extra MFA OTP),
+                close old/extra tabs to free Windows Chromium RAM, and re-navigate Sales -> Order -> eKey-in."""
+                last_progress_ts[0] = time.time()
+                add_log(f"♻️ [RAM Recycle] Reopening fresh e-Trust eKey-in tab ({reason}) — keeping session (no extra OTP)...")
+                crash_ev.clear()
+                last_err = None
+                for _attempt in range(2):
+                    new_pg = None
+                    try:
+                        new_pg = ctx.new_page()
+                        new_pg.set_default_timeout(15000)
+                        new_pg.on("dialog", dialog_cb)
+                        try:
+                            new_pg.on("crash", lambda *_: crash_ev.set())
+                        except Exception:
+                            pass
+                        # Close old bloated page and any stray tabs to release Chromium renderer RAM
+                        try:
+                            for pg_item in list(ctx.pages):
+                                if pg_item is not new_pg:
+                                    try:
+                                        pg_item.close()
+                                    except Exception:
+                                        pass
+                        except Exception:
+                            pass
+                        if old_pg is not None and old_pg is not new_pg:
+                            try:
+                                if not old_pg.is_closed():
+                                    old_pg.close()
+                            except Exception:
+                                pass
+                        gc.collect()
+                        last_progress_ts[0] = time.time()
+
+                        new_pg.goto("https://etrust.my.coway.com/common/main.do", wait_until="domcontentloaded", timeout=45000)
+                        nav_deadline = time.time() + 60.0
+                        r_stage = 0
+                        r_last_act = 0.0
+                        nav_ready = False
+                        while time.time() < nav_deadline:
+                            with state_lock:
+                                if state["stop_requested"]:
+                                    raise InterruptedError("Stopped by user.")
+                            if crash_ev.is_set() or _is_s2_page_crashed(new_pg, crash_ev):
+                                raise _S2TabCrashError("Fresh eKey-in tab crashed during reload.")
+                            if has_visible_item(new_pg, "NEW", sidebar_only=False) or is_nric_entry_popup_open(new_pg):
+                                nav_ready = True
+                                break
+                            r_now = time.time()
+                            if r_stage == 0:
+                                if has_visible_item(new_pg, "Order", sidebar_only=True):
+                                    r_stage = 1
+                                    continue
+                                if has_visible_item(new_pg, "Sales", sidebar_only=True) and (r_now - r_last_act > 2.5):
+                                    single_physical_click(new_pg, "Sales", sidebar_only=True)
+                                    r_last_act = time.time()
+                                    time.sleep(1.2)
+                                    if has_visible_item(new_pg, "Order", sidebar_only=True):
+                                        r_stage = 1
+                            elif r_stage == 1:
+                                if has_visible_item(new_pg, "eKey-in", sidebar_only=True):
+                                    r_stage = 2
+                                    continue
+                                if has_visible_item(new_pg, "Order", sidebar_only=True) and (r_now - r_last_act > 2.5):
+                                    single_physical_click(new_pg, "Order", sidebar_only=True)
+                                    r_last_act = time.time()
+                                    time.sleep(1.2)
+                                    if has_visible_item(new_pg, "eKey-in", sidebar_only=True):
+                                        r_stage = 2
+                            elif r_stage == 2:
+                                if has_visible_item(new_pg, "NEW", sidebar_only=False):
+                                    nav_ready = True
+                                    break
+                                if has_visible_item(new_pg, "eKey-in", sidebar_only=True) and (r_now - r_last_act > 3.0):
+                                    single_physical_click(new_pg, "eKey-in", sidebar_only=True)
+                                    r_last_act = time.time()
+                                    time.sleep(2.0)
+                                    if has_visible_item(new_pg, "NEW", sidebar_only=False):
+                                        nav_ready = True
+                                        break
+                            time.sleep(0.5)
+                        if not nav_ready:
+                            raise RuntimeError("Timeout re-opening Sales -> Order -> eKey-in on fresh tab (check if e-Trust session expired).")
+                        last_progress_ts[0] = time.time()
+                        add_log("✅ [RAM Recycle] Fresh eKey-in tab ready (memory cleared)!")
+                        return new_pg
+                    except InterruptedError:
+                        raise
+                    except Exception as rec_e:
+                        last_err = rec_e
+                        old_pg = new_pg if new_pg is not None else old_pg
+                        if _attempt == 0:
+                            add_log(f"  ⚠️ S2 tab reopen attempt 1 failed ({str(rec_e)[:100]}), retrying once...")
+                            time.sleep(1.2)
+                raise _S2TabCrashError(f"Failed to reopen fresh eKey-in tab after 2 attempts: {last_err}")
+
+            S2_PAGE_RECYCLE_EVERY = 175
+            S2_MAX_TAB_CRASH_RECOVERIES = 6
+            S2_MAX_CONSECUTIVE_CRASHES = 3
+            rows_since_recycle = 0
+            tab_crash_recoveries = 0
+            consecutive_tab_crashes = 0
+
+            def _recover_s2_tab_crash(row_lbl, err, row_idx=None, already_saved=False):
+                nonlocal page, rows_since_recycle, tab_crash_recoveries, consecutive_tab_crashes
+                if not already_saved and row_idx is not None:
+                    df.iloc[row_idx, 5] = ""
+                    df.iloc[row_idx, 6] = ""
+                tab_crash_recoveries += 1
+                consecutive_tab_crashes += 1
+                if tab_crash_recoveries > S2_MAX_TAB_CRASH_RECOVERIES or consecutive_tab_crashes > S2_MAX_CONSECUTIVE_CRASHES:
+                    raise _S2TabCrashError(
+                        f"S2 browser tab crashed repeatedly ({tab_crash_recoveries}x, {consecutive_tab_crashes} consecutive) at {row_lbl}: {err}"
+                    )
+                note = "row already enriched" if already_saved else "row left Not Enriched for later resume"
+                add_log(
+                    f"🩹 [Auto-Recover #{tab_crash_recoveries}/{S2_MAX_TAB_CRASH_RECOVERIES}] "
+                    f"Tab crash / Frame detached at {row_lbl} ({str(err)[:110]}) — "
+                    f"reopening fresh eKey-in tab & continuing from next ID ({note})..."
+                )
+                page = _open_fresh_ekeyin_page(
+                    context, page, page_crashed_event, _on_native_dialog,
+                    reason=f"auto-recovery #{tab_crash_recoveries} after {row_lbl}",
+                )
+                rows_since_recycle = 0
+                last_progress_ts[0] = time.time()
+
             consecutive_skips = 0
             last_skip_screen_msg = ""
             def _record_row_outcome(saved, skip_screen_msg="", row_id_lbl=""):
                 nonlocal consecutive_skips, last_skip_screen_msg
                 if saved:
                     consecutive_skips = 0
+                    with state_lock:
+                        if state.get("last_skip_message"):
+                            state["last_skip_message"] = ""
                 else:
-                    if skip_screen_msg:
-                        last_skip_screen_msg = skip_screen_msg
+                    clean_skip_msg = "" if _is_ignorable_etrust_helper_text(skip_screen_msg) else str(skip_screen_msg or "").strip()
+                    if clean_skip_msg:
+                        last_skip_screen_msg = clean_skip_msg
                         with state_lock:
-                            state["last_skip_message"] = skip_screen_msg
-                    if row_id_lbl and skip_screen_msg:
-                        add_log(f'Skipped [{row_id_lbl}]: Screen message -> "{skip_screen_msg}"')
+                            state["last_skip_message"] = clean_skip_msg
+                    if row_id_lbl and clean_skip_msg:
+                        add_log(f'Skipped [{row_id_lbl}]: Screen message -> "{clean_skip_msg}"')
                     consecutive_skips += 1
                     if consecutive_skips >= MAX_CONSECUTIVE_SKIPS:
                         live_diag = capture_dom_screen_text(
@@ -4758,8 +5398,15 @@ def extraction_worker(filepath=None, queued_df=None, queue_label="", source_file
                         play_alert_bell("Sosumi")
                         raise _S2SkipLimitStop(stop_banner)
 
+            _s2_eta_samples = deque(maxlen=20)
+            if not fleet_precheck_done and pending_indices:
+                _apply_fleet_precheck_to_pending()
+            midrun_skip_cids = set()
+            last_midrun_fleet_check = time.time()
+            MIDRUN_FLEET_REFRESH_SEC = 180.0
             for pos, idx in enumerate(pending_indices):
                 row_saved_this_iter = False
+                row_fleet_dup_skipped = False
                 row_iter_ts = time.time()
                 row_popup_texts = []
                 row_skip_msg = ""
@@ -4774,8 +5421,42 @@ def extraction_worker(filepath=None, queued_df=None, queue_label="", source_file
                             _check_s2_stall()
                         raise InterruptedError("Stopped by user.")
 
+                # Periodic mid-batch Fleet Relay + local S3 skip-cache refresh (every 3 minutes)
+                if (time.time() - last_midrun_fleet_check) >= MIDRUN_FLEET_REFRESH_SEC:
+                    last_midrun_fleet_check = time.time()
+                    try:
+                        rem_check_items = []
+                        for _rpi in pending_indices[pos:pos + 300]:
+                            _rc = str(df.iloc[_rpi, 0]).strip() if len(df.columns) > 0 else ""
+                            _ro = str(df.iloc[_rpi, 1]).strip() if len(df.columns) > 1 else ""
+                            if _rc and _rc not in midrun_skip_cids:
+                                rem_check_items.append({"cid": _rc, "order_no": _ro})
+                        if rem_check_items:
+                            mr_res = precheck_and_claim_fleet_s2(
+                                rem_check_items,
+                                claim_fresh=False,
+                                check_other_extracted=(not _is_cloud_claimed_batch),
+                            )
+                            if isinstance(mr_res, dict) and mr_res.get("ok"):
+                                newly_sk = set((mr_res.get("skip_enriched") or {}).keys()) | set((mr_res.get("skip_claimed") or {}).keys())
+                                newly_sk -= midrun_skip_cids
+                                if newly_sk:
+                                    midrun_skip_cids.update(newly_sk)
+                                    add_log(f"🧠 Mid-run Fleet Sync: detected {len(newly_sk)} newly enriched/claimed ID(s) on other laptop — will auto-skip.")
+                    except Exception:
+                        pass
+
+                row_active_t0 = time.time()
+
                 cid_val = str(df.iloc[idx, 0]).strip() if len(df.columns) > 0 else ""
                 ord_val = str(df.iloc[idx, 1]).strip() if len(df.columns) > 1 else ""
+                if cid_val and cid_val in midrun_skip_cids:
+                    skipped_fleet_dups += 1
+                    completed_in_session += 1
+                    current_done = already_done + completed_in_session
+                    add_log(f"🧠 Auto-skipped fleet duplicate [{cid_val}] (processed by another laptop mid-run).")
+                    last_progress_ts[0] = time.time()
+                    continue
                 raw_nric = str(df.iloc[idx, 3]).strip()
                 if raw_nric.endswith(".0"):
                     raw_nric = raw_nric[:-2]
@@ -4785,151 +5466,211 @@ def extraction_worker(filepath=None, queued_df=None, queue_label="", source_file
                 last_nric = clean_nric
                 row_id_lbl = cid_val or clean_nric or f"Row {idx+1}"
 
-                # Clear any stray modal/overlay left on screen before starting this row
-                for dm in drain_etrust_modals(page, max_modals=3, allow_new_cancel=True, log_dismissals=True):
-                    if dm.get("text"):
-                        row_popup_texts.append(dm["text"])
+                # Periodic browser tab recycling every 175 rows to prevent Windows Chromium RAM buildup / Aw, Snap!
+                if rows_since_recycle >= S2_PAGE_RECYCLE_EVERY:
+                    try:
+                        page = _open_fresh_ekeyin_page(
+                            context, page, page_crashed_event, _on_native_dialog,
+                            reason=f"periodic RAM recycle after {rows_since_recycle} rows",
+                        )
+                        rows_since_recycle = 0
+                    except (InterruptedError, _S2StallWatchdogStop, _S2SkipLimitStop):
+                        raise
+                    except Exception as _s2_rec_err:
+                        if isinstance(_s2_rec_err, _S2TabCrashError) or _is_s2_crash_exception(_s2_rec_err) or page_crashed_event.is_set():
+                            _recover_s2_tab_crash(row_id_lbl, _s2_rec_err, row_idx=idx, already_saved=False)
+                            continue
+                        raise
 
-                if is_customer_contact_modal_open(page) or is_detail_window_open(page):
-                    close_modals_and_return_to_ekeyin_page(page)
+                rows_since_recycle += 1
+                try:
+                    _check_s2_crash(row_id_lbl)
 
-                if not is_nric_entry_popup_open(page):
-                    add_log("Clicking NEW...")
-                    single_physical_click(page, "NEW", sidebar_only=False)
-                    time.sleep(1.2)
-                    for dm in drain_etrust_modals(page, max_modals=2, allow_new_cancel=True, log_dismissals=True):
+                    # Clear any stray modal/overlay left on screen before starting this row
+                    for dm in drain_etrust_modals(page, max_modals=3, allow_new_cancel=True, log_dismissals=True):
                         if dm.get("text"):
                             row_popup_texts.append(dm["text"])
+
+                    if is_customer_contact_modal_open(page) or is_detail_window_open(page):
+                        close_modals_and_return_to_ekeyin_page(page)
+
                     if not is_nric_entry_popup_open(page):
+                        add_log("Clicking NEW...")
                         single_physical_click(page, "NEW", sidebar_only=False)
-                        time.sleep(1.5)
+                        time.sleep(1.2)
                         for dm in drain_etrust_modals(page, max_modals=2, allow_new_cancel=True, log_dismissals=True):
                             if dm.get("text"):
                                 row_popup_texts.append(dm["text"])
+                        if not is_nric_entry_popup_open(page):
+                            single_physical_click(page, "NEW", sidebar_only=False)
+                            time.sleep(1.5)
+                            for dm in drain_etrust_modals(page, max_modals=2, allow_new_cancel=True, log_dismissals=True):
+                                if dm.get("text"):
+                                    row_popup_texts.append(dm["text"])
 
-                if not is_nric_entry_popup_open(page):
-                    row_popup_texts.extend(_get_native_dialogs_since(row_iter_ts))
-                    row_skip_msg = capture_dom_screen_text(
+                    if not is_nric_entry_popup_open(page):
+                        _check_s2_crash(row_id_lbl)
+                        row_popup_texts.extend(_get_native_dialogs_since(row_iter_ts))
+                        row_skip_msg = capture_dom_screen_text(
+                            page,
+                            fallback_reason="Page timeout — could not open NEW popup",
+                            recent_texts=row_popup_texts,
+                        )
+                        _record_row_outcome(False, skip_screen_msg=row_skip_msg, row_id_lbl=row_id_lbl)
+                        _check_s2_stall()
+                        continue
+
+                    add_log(f"[Row {idx+1}/{total_rows}] Entering NRIC: {clean_nric} & SOF: AAA_...")
+                    if not fill_ekeyin_popup(page, clean_nric):
+                        _check_s2_crash(row_id_lbl)
+                        row_popup_texts.extend(_get_native_dialogs_since(row_iter_ts))
+                        row_skip_msg = capture_dom_screen_text(
+                            page,
+                            fallback_reason="Page timeout — could not fill NRIC/SOF input fields",
+                            recent_texts=row_popup_texts,
+                        )
+                        close_modals_and_return_to_ekeyin_page(page)
+                        _record_row_outcome(False, skip_screen_msg=row_skip_msg, row_id_lbl=row_id_lbl)
+                        _check_s2_stall()
+                        continue
+
+                    time.sleep(0.4)
+                    add_log("Clicking Confirm...")
+                    single_physical_click(page, "Confirm", sidebar_only=False)
+
+                    popup_res = wait_and_handle_customer_popup(
                         page,
-                        fallback_reason="Page timeout — could not open NEW popup",
-                        recent_texts=row_popup_texts,
+                        timeout_sec=10.0,
+                        native_dialog_getter=lambda: _get_native_dialogs_since(row_iter_ts),
                     )
-                    _record_row_outcome(False, skip_screen_msg=row_skip_msg, row_id_lbl=row_id_lbl)
-                    _check_s2_stall()
-                    continue
+                    popup_status = popup_res.get("status", "NONE") if isinstance(popup_res, dict) else str(popup_res or "NONE")
+                    for pt in (popup_res.get("texts") or [] if isinstance(popup_res, dict) else []):
+                        if pt and pt not in row_popup_texts:
+                            row_popup_texts.append(pt)
 
-                add_log(f"[Row {idx+1}/{total_rows}] Entering NRIC: {clean_nric} & SOF: AAA_...")
-                if not fill_ekeyin_popup(page, clean_nric):
-                    row_popup_texts.extend(_get_native_dialogs_since(row_iter_ts))
-                    row_skip_msg = capture_dom_screen_text(
-                        page,
-                        fallback_reason="Page timeout — could not fill NRIC/SOF input fields",
-                        recent_texts=row_popup_texts,
-                    )
-                    close_modals_and_return_to_ekeyin_page(page)
-                    _record_row_outcome(False, skip_screen_msg=row_skip_msg, row_id_lbl=row_id_lbl)
-                    _check_s2_stall()
-                    continue
-
-                time.sleep(0.4)
-                add_log("Clicking Confirm...")
-                single_physical_click(page, "Confirm", sidebar_only=False)
-
-                popup_res = wait_and_handle_customer_popup(
-                    page,
-                    timeout_sec=10.0,
-                    native_dialog_getter=lambda: _get_native_dialogs_since(row_iter_ts),
-                )
-                popup_status = popup_res.get("status", "NONE") if isinstance(popup_res, dict) else str(popup_res or "NONE")
-                for pt in (popup_res.get("texts") or [] if isinstance(popup_res, dict) else []):
-                    if pt and pt not in row_popup_texts:
-                        row_popup_texts.append(pt)
-
-                if popup_status == "NEW_CANCEL":
-                    # Strictly leave skipped row as Not Enriched (empty phones, never marked Enriched in ledger)
-                    df.iloc[idx, 5] = ""
-                    df.iloc[idx, 6] = ""
-                    row_popup_texts.extend(_get_native_dialogs_since(row_iter_ts))
-                    row_skip_msg = capture_dom_screen_text(
-                        page,
-                        fallback_reason="New Customer popup — no existing customer record",
-                        recent_texts=row_popup_texts,
-                    )
-                    time.sleep(0.8)
-                    close_modals_and_return_to_ekeyin_page(page)
-                else:
-                    add_log("Clicking Select Another Contact...")
-                    if click_select_another_contact(page, timeout_sec=12.0, captured_texts=row_popup_texts):
-                        time.sleep(1.2)
-                        # Clear any post-click notice overlay before reading contact grid
-                        for dm in drain_etrust_modals(page, max_modals=2, allow_new_cancel=False, log_dismissals=True):
-                            if dm.get("text") and dm["text"] not in row_popup_texts:
-                                row_popup_texts.append(dm["text"])
-                        phones = extract_phones_from_latest_contact_row(page, captured_texts=row_popup_texts)
-                        raw_t1 = phones.get("tel1", "").strip()
-                        raw_t2 = phones.get("tel2", "").strip()
-                        t1_val = _normalize_malaysian_phone(raw_t1) if _is_real_enriched_phone(raw_t1) else ""
-                        t2_val = _normalize_malaysian_phone(raw_t2) if _is_real_enriched_phone(raw_t2) else ""
-                        row_cnt = phones.get("rowCount", 1)
-
-                        if not _has_enriched_phone(t1_val, t2_val):
-                            df.iloc[idx, 5] = ""
-                            df.iloc[idx, 6] = ""
-                            row_popup_texts.extend(_get_native_dialogs_since(row_iter_ts))
-                            row_skip_msg = capture_dom_screen_text(
-                                page,
-                                fallback_reason=f"No phone fields on page (checked bottom contact row {row_cnt})",
-                                recent_texts=row_popup_texts,
-                            )
-                        else:
-                            df.iloc[idx, 5] = t1_val
-                            df.iloc[idx, 6] = t2_val
-                            row_saved_this_iter = True
-                            saved_in_session += 1
-                            last_progress_ts[0] = time.time()
-                            mark_row_enriched(
-                                df.iloc[idx, 0], df.iloc[idx, 1], df.iloc[idx, 2], clean_nric, df.iloc[idx, 4],
-                                t1_val, t2_val, source_file=file_label,
-                                row_date=(df.iloc[idx, 7] if len(df.columns) > 7 else ""),
-                                row_batch=(df.iloc[idx, 8] if len(df.columns) > 8 else ""),
-                            )
-                            with state_lock:
-                                state['latest_df'] = _extract_enriched_rows_df(df)
-                                state['latest_output_file'] = temp_output_filepath
-                            if _is_owner_laptop():
-                                _save_s2_temp_progress(df, temp_output_filepath)
-                            else:
-                                _vault_save_s2_running_checkpoint(session_code, df, src_files)
-                            add_log(f"Saved Row {idx+1} (contact #{row_cnt}) | Tel 1: {t1_val or '-'} | Tel 2: {t2_val or '-'}")
-
-                        if not close_modals_and_return_to_ekeyin_page(page):
-                            add_log("FAILED: Could not return cleanly to eKey-in page. Retrying close...")
-                            close_modals_and_return_to_ekeyin_page(page)
-                    else:
+                    if popup_status == "NEW_CANCEL":
+                        # Strictly leave skipped row as Not Enriched (empty phones, never marked Enriched in ledger)
                         df.iloc[idx, 5] = ""
                         df.iloc[idx, 6] = ""
                         row_popup_texts.extend(_get_native_dialogs_since(row_iter_ts))
                         row_skip_msg = capture_dom_screen_text(
                             page,
-                            fallback_reason="Page timeout — 'Select Another Contact' button not found",
+                            fallback_reason="New Customer popup — no existing customer record",
                             recent_texts=row_popup_texts,
                         )
+                        time.sleep(0.8)
                         close_modals_and_return_to_ekeyin_page(page)
+                    else:
+                        add_log("Clicking Select Another Contact...")
+                        if click_select_another_contact(page, timeout_sec=12.0, captured_texts=row_popup_texts):
+                            time.sleep(1.2)
+                            # Clear any post-click notice overlay before reading contact grid
+                            for dm in drain_etrust_modals(page, max_modals=2, allow_new_cancel=False, log_dismissals=True):
+                                if dm.get("text") and dm["text"] not in row_popup_texts:
+                                    row_popup_texts.append(dm["text"])
+                            phones = extract_phones_from_latest_contact_row(page, captured_texts=row_popup_texts)
+                            raw_t1 = phones.get("tel1", "").strip()
+                            raw_t2 = phones.get("tel2", "").strip()
+                            t1_val = _normalize_malaysian_phone(raw_t1) if _is_real_enriched_phone(raw_t1) else ""
+                            t2_val = _normalize_malaysian_phone(raw_t2) if _is_real_enriched_phone(raw_t2) else ""
+                            row_cnt = phones.get("rowCount", 1)
+
+                            if not _has_enriched_phone(t1_val, t2_val):
+                                _check_s2_crash(row_id_lbl)
+                                df.iloc[idx, 5] = ""
+                                df.iloc[idx, 6] = ""
+                                row_popup_texts.extend(_get_native_dialogs_since(row_iter_ts))
+                                row_skip_msg = capture_dom_screen_text(
+                                    page,
+                                    fallback_reason=f"No phone fields on page (checked bottom contact row {row_cnt})",
+                                    recent_texts=row_popup_texts,
+                                )
+                            else:
+                                # Post-load duplicate guard: if discovered to belong to another laptop's already-processed
+                                # record after loading the page, auto-skip cleanly without firing a noisy duplicate warning!
+                                _post_dup_hit = False
+                                if cid_val or ord_val:
+                                    with _fleet_sync_lock:
+                                        if cid_val and (cid_val in _fleet_enriched_cids or cid_val in _fleet_dup_cids):
+                                            _post_dup_hit = True
+                                    if not _post_dup_hit and cid_val in midrun_skip_cids:
+                                        _post_dup_hit = True
+                                    if not _post_dup_hit and _is_owner_laptop():
+                                        _loc_hit = _check_local_s3_registry_dups([{"cid": cid_val, "order_no": ord_val}])
+                                        if _loc_hit:
+                                            _post_dup_hit = True
+                                if _post_dup_hit:
+                                    df.iloc[idx, 5] = ""
+                                    df.iloc[idx, 6] = ""
+                                    row_fleet_dup_skipped = True
+                                    skipped_fleet_dups += 1
+                                    last_progress_ts[0] = time.time()
+                                    add_log(f"🧠 Auto-skipped post-load fleet duplicate [{cid_val or ord_val}] (already processed by another laptop — suppressed duplicate alert).")
+                                else:
+                                    df.iloc[idx, 5] = t1_val
+                                    df.iloc[idx, 6] = t2_val
+                                    row_saved_this_iter = True
+                                    saved_in_session += 1
+                                    last_progress_ts[0] = time.time()
+                                    mark_row_enriched(
+                                        df.iloc[idx, 0], df.iloc[idx, 1], df.iloc[idx, 2], clean_nric, df.iloc[idx, 4],
+                                        t1_val, t2_val, source_file=file_label,
+                                        row_date=(df.iloc[idx, 7] if len(df.columns) > 7 else ""),
+                                        row_batch=(df.iloc[idx, 8] if len(df.columns) > 8 else ""),
+                                    )
+                                    with state_lock:
+                                        state['latest_df'] = _extract_enriched_rows_df(df)
+                                        state['latest_output_file'] = temp_output_filepath
+                                    if _is_owner_laptop():
+                                        _save_s2_temp_progress(df, temp_output_filepath)
+                                    else:
+                                        _vault_save_s2_running_checkpoint(session_code, df, src_files)
+                                    add_log(f"Saved Row {idx+1} (contact #{row_cnt}) | Tel 1: {t1_val or '-'} | Tel 2: {t2_val or '-'}")
+
+                            if not close_modals_and_return_to_ekeyin_page(page):
+                                _check_s2_crash(row_id_lbl)
+                                add_log("FAILED: Could not return cleanly to eKey-in page. Retrying close...")
+                                close_modals_and_return_to_ekeyin_page(page)
+                        else:
+                            _check_s2_crash(row_id_lbl)
+                            df.iloc[idx, 5] = ""
+                            df.iloc[idx, 6] = ""
+                            row_popup_texts.extend(_get_native_dialogs_since(row_iter_ts))
+                            row_skip_msg = capture_dom_screen_text(
+                                page,
+                                fallback_reason="Page timeout — 'Select Another Contact' button not found",
+                                recent_texts=row_popup_texts,
+                            )
+                            close_modals_and_return_to_ekeyin_page(page)
+                    consecutive_tab_crashes = 0
+                except (InterruptedError, _S2StallWatchdogStop, _S2SkipLimitStop):
+                    raise
+                except Exception as _row_crash_exc:
+                    if isinstance(_row_crash_exc, _S2TabCrashError) or _is_s2_crash_exception(_row_crash_exc) or page_crashed_event.is_set():
+                        _recover_s2_tab_crash(row_id_lbl, _row_crash_exc, row_idx=idx, already_saved=row_saved_this_iter)
+                        continue
+                    raise
 
                 completed_in_session += 1
+                row_dur = time.time() - row_active_t0
+                if 0.05 <= row_dur <= 180.0:
+                    _s2_eta_samples.append(row_dur)
                 current_done = already_done + completed_in_session
                 remaining = len(pending_indices) - completed_in_session
-                elapsed = time.time() - batch_start_time
-                avg_sec = elapsed / max(1, completed_in_session)
-                eta_sec = int(avg_sec * remaining)
-                eta_str = f"{eta_sec // 60}m {eta_sec % 60}s remaining" if remaining > 0 else "Completed!"
+                eta_info = _compute_s2_rolling_eta(_s2_eta_samples, remaining, min_samples=4)
 
                 with state_lock:
                     state["progress"] = {
                         "current": current_done,
                         "total": total_rows,
+                        "saved": saved_in_session,
+                        "enriched": already_done + saved_in_session,
+                        "skipped_fleet_dups": skipped_fleet_dups,
                         "percent": int((current_done / max(1, total_rows)) * 100),
-                        "eta": eta_str
+                        "eta": eta_info["eta"],
+                        "eta_seconds": eta_info["eta_seconds"],
+                        "eta_finish_time": eta_info["eta_finish_time"],
+                        "eta_label": eta_info["eta_label"],
                     }
                 _hb_metrics["current"] = current_done
                 _hb_metrics["saved"] = saved_in_session
@@ -4937,20 +5678,31 @@ def extraction_worker(filepath=None, queued_df=None, queue_label="", source_file
                 id_entry = {"customer_id": cid_val, "order_no": ord_val, "nric": clean_nric, "saved": True} if row_saved_this_iter else None
                 emit_live_progress(file_label, current_done, total_rows, saved_in_session, clean_nric, session_code, new_id_entry=id_entry)
 
-                _record_row_outcome(row_saved_this_iter, skip_screen_msg=row_skip_msg, row_id_lbl=row_id_lbl)
+                if not row_fleet_dup_skipped:
+                    _record_row_outcome(row_saved_this_iter, skip_screen_msg=row_skip_msg, row_id_lbl=row_id_lbl)
                 _check_s2_stall()
 
             watchdog_stop_event.set()
             fp_fin, fn_fin, cnt_fin = _finalize_now(open_file=True)
+            skip_sum = f" (Auto-skipped {skipped_fleet_dups} fleet duplicates)" if skipped_fleet_dups > 0 else ""
             if fn_fin:
-                add_log(f"Session finished! Saved {cnt_fin} enriched rows -> {fn_fin}")
+                add_log(f"Session finished! Saved {cnt_fin} enriched rows -> {fn_fin}{skip_sum}")
             else:
-                add_log("Session finished with 0 enriched rows.")
+                add_log(f"Session finished with 0 enriched rows.{skip_sum}")
             play_ding()
             try:
                 browser.close()
             except Exception:
                 pass
+    except _S2TabCrashError as tc_err:
+        run_outcome = "error"
+        error_trace = str(tc_err)
+        fp_fin, fn_fin, cnt_fin = _finalize_now(open_file=True) if df is not None else ("", "", 0)
+        add_log(f"💥 {tc_err} Saved {cnt_fin} enriched rows -> {fn_fin or 'partial output'}.")
+        with state_lock:
+            state["status_mode"] = "error"
+            state["status_alert"] = f"Tab Crashed (Aw, Snap!) — saved {cnt_fin} rows to {fn_fin or 'Excel'}."
+        play_alert_bell("Sosumi")
     except _S2StallWatchdogStop as st_err:
         run_outcome = "stalled"
         fp_fin, fn_fin, cnt_fin = _finalize_now(open_file=True) if df is not None else ("", "", 0)
@@ -4988,8 +5740,13 @@ def extraction_worker(filepath=None, queued_df=None, queue_label="", source_file
             state["progress"] = {
                 "current": enriched_now,
                 "total": total_rows,
+                "saved": saved_in_session,
+                "enriched": enriched_now,
                 "percent": int((enriched_now / max(1, total_rows)) * 100),
                 "eta": "Stopped (10 Skips)",
+                "eta_seconds": None,
+                "eta_finish_time": "",
+                "eta_label": "",
             }
         if fn_fin:
             add_log(f"[System] Saved {cnt_fin} enriched rows to {fn_fin}. All {remaining_unenriched} skipped & unreached rows remain Not Enriched for 1-click resume!")
@@ -5957,7 +6714,7 @@ HTML_PAGE = """<!DOCTYPE html>
         <select id="cloudTmFilter" onchange="renderCloudS2Checklist()" style="display:none;flex:1;min-width:130px;padding:6px 8px;border-radius:8px;border:1px solid rgba(148,163,184,0.28);background:rgba(15,23,42,0.85);color:#e2e8f0;font-size:11.5px;">
           <option value="">All Teammates</option>
         </select>
-        <input type="number" id="cloudLimitInput" min="1" max="1000" placeholder="Limit (opt, e.g. 100)" style="width:132px;padding:6px 8px;border-radius:8px;border:1px solid rgba(148,163,184,0.28);background:rgba(15,23,42,0.85);color:#e2e8f0;font-size:11.5px;">
+        <input type="number" id="cloudLimitInput" min="1" max="2000" placeholder="Limit (max 2000)" style="width:132px;padding:6px 8px;border-radius:8px;border:1px solid rgba(148,163,184,0.28);background:rgba(15,23,42,0.85);color:#e2e8f0;font-size:11.5px;">
       </div>
       <div id="cloudS2Checklist" class="s1-checklist">
         <div style="color:var(--muted);font-size:11.5px;padding:6px;">Loading your unenriched S1 batches...</div>
@@ -6117,7 +6874,7 @@ let selectedBatchPaths = new Set();
 
 async function refreshS1Exports(manual = false) {
   try {
-    const res = await fetch('/api/enrichment_summary');
+    const res = await fetch(manual ? '/api/enrichment_summary?sync=1' : '/api/enrichment_summary');
     const data = await res.json();
     const files = (data && data.batches) ? data.batches : [];
     cachedS1Batches = files;
@@ -6135,7 +6892,7 @@ async function refreshS1Exports(manual = false) {
       balBtn.disabled = unRows <= 0;
     }
 
-    const sig = JSON.stringify(files.map(f => f.path + ':' + f.mtime + ':' + f.enriched_rows + ':' + f.total_rows));
+    const sig = JSON.stringify(files.map(f => f.path + ':' + f.mtime + ':' + f.enriched_rows + ':' + (f.fleet_dup_rows || 0) + ':' + f.unenriched_rows + ':' + f.total_rows));
     const listEl = document.getElementById('s1Checklist');
     if (sig !== lastS1Sig) {
       lastS1Sig = sig;
@@ -6543,14 +7300,14 @@ async function claimCloudSelected() {
     );
     return;
   }
-  await _doCloudClaim({ batch_keys: keys, teammate_name: tm, today_only: !cloudShowOlder && !keys.length, limit: limRaw > 0 ? limRaw : 500 });
+  await _doCloudClaim({ batch_keys: keys, teammate_name: tm, today_only: !cloudShowOlder && !keys.length, limit: limRaw > 0 ? Math.min(2000, limRaw) : 2000 });
 }
 
 async function claimCloudAll() {
   const effOwner = isEffectiveCloudOwner();
   const tm = effOwner ? (document.getElementById('cloudTmFilter')?.value || '').trim() : '';
   const limRaw = parseInt(document.getElementById('cloudLimitInput')?.value || '0', 10);
-  await _doCloudClaim({ batch_keys: [], teammate_name: tm, today_only: !cloudShowOlder, limit: limRaw > 0 ? limRaw : 500 });
+  await _doCloudClaim({ batch_keys: [], teammate_name: tm, today_only: !cloudShowOlder, limit: limRaw > 0 ? Math.min(2000, limRaw) : 2000 });
 }
 
 async function _doCloudClaim(body) {
@@ -6568,8 +7325,9 @@ async function _doCloudClaim(body) {
     }
     const ft = document.getElementById('fileTitle');
     const fs = document.getElementById('fileSub');
+    const lockMin = Math.max(1, Math.round((Number(out.ttl_sec) || 2700) / 60));
     if (ft) ft.textContent = out.label || 'Cloud S2 Queue Ready';
-    if (fs) fs.textContent = `Claimed ${out.claimed_count} rows (locked 45m) -> click Start Enricher!`;
+    if (fs) fs.textContent = `Claimed ${out.claimed_count} rows (locked ${lockMin}m) -> click Start Enricher!`;
     showToast(`Claimed ${out.claimed_count} rows — ready to click Start Enricher!`, 'success', 3800);
     refreshCloudS2Pool(false);
     fetchStatus();
@@ -7112,6 +7870,8 @@ class RequestHandler(BaseHTTPRequestHandler):
         elif parsed.path == "/api/s1_exports":
             self._send_json({"ok": True, "files": list_s1_exports()})
         elif parsed.path == "/api/enrichment_summary":
+            if (qs.get("sync", ["0"])[0] or "").strip() in ("1", "true", "yes"):
+                threading.Thread(target=sync_fleet_enriched_sets_once, args=(True,), daemon=True).start()
             self._send_json(compute_enrichment_summary())
         elif parsed.path == "/api/cloud_s2/summary":
             self._send_json(fetch_cloud_s2_summary())
@@ -7143,9 +7903,11 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "stop_requested": state["stop_requested"],
                 "status_mode": state.get("status_mode", ""),
                 "status_alert": state.get("status_alert", ""),
-                "last_skip_message": state.get("last_skip_message", ""),
+                "last_skip_message": "" if _is_ignorable_etrust_helper_text(state.get("last_skip_message", "")) else state.get("last_skip_message", ""),
                 "logs": list(state["logs"]),
                 "progress": state["progress"],
+                "enriched_count": int((state.get("progress") or {}).get("enriched") or (state.get("progress") or {}).get("saved") or 0),
+                "saved_count": int((state.get("progress") or {}).get("saved") or 0),
                 "license": verify_license(),
                 "chromium_setup": dict(chromium_setup_state),
                 "is_frozen": _IS_FROZEN,
@@ -7337,7 +8099,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             else:
                 to_arg = False
             raw_lim = int(body.get("limit") or 0)
-            lim_arg = 1000 if raw_lim <= 0 else min(1000, raw_lim)
+            lim_arg = 2000 if raw_lim <= 0 else min(2000, raw_lim)
             res = claim_and_queue_cloud_s2(
                 batch_keys=body.get("batch_keys") or None,
                 teammate_name=tm_arg,
@@ -7442,6 +8204,7 @@ def run_app():
         _open_standalone_ui_window(PORT)
         return
     threading.Thread(target=_warm_s1_caches_background, daemon=True).start()
+    threading.Thread(target=_fleet_enriched_sync_background_loop, daemon=True).start()
     server = ThreadedHTTPServer(("127.0.0.1", PORT), RequestHandler)
     _active_http_server[0] = server
     print(f"Enricher Server running on http://127.0.0.1:{PORT}", flush=True)

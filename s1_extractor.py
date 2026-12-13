@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 import os
+import gc
 import re
 import sys
 import time
@@ -24,6 +25,7 @@ import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -277,8 +279,10 @@ state = {
 }
 state_lock = threading.Lock()
 _totals_cache = {"ts": 0.0, "data": None}
-state["progress"] = {"current": 0, "total": 0, "saved": 0, "percent": 0.0, "eta": "--:--"}
+state["progress"] = {"current": 0, "total": 0, "saved": 0, "percent": 0.0, "eta": "--:--", "eta_seconds": None, "eta_finish_time": "", "eta_label": ""}
 _loop_t0 = [None]
+_eta_samples = deque(maxlen=20)
+_MYT_TZ = timezone(timedelta(hours=8))
 _telemetry_lock = threading.Lock()
 _last_live_emit = [0.0]
 _last_cmd_poll = [0.0]
@@ -332,16 +336,47 @@ def play_alert_bell(sound="Glass"):
     except Exception:
         play_ding()
 
-def update_prog(done_idx, total, saved, skipped_global=None, leased_others=None, chunk_num=None, force_recheck=None):
+def _compute_rolling_eta(samples, remaining, min_samples=4):
+    """Compute rolling ETA from the last 15-20 active item durations (excluding instant auto-skips)."""
+    rem = max(0, int(remaining or 0))
+    if rem <= 0:
+        return {"eta_seconds": 0, "eta_finish_time": "", "eta_label": "", "eta": "0s"}
+    if len(samples) < min_samples:
+        return {"eta_seconds": None, "eta_finish_time": "", "eta_label": "calculating...", "eta": "calculating..."}
+    avg_sec = max(0.15, sum(samples) / float(len(samples)))
+    eta_sec = max(1, int(round(avg_sec * rem)))
+    fin_hhmm = (datetime.now(_MYT_TZ) + timedelta(seconds=eta_sec)).strftime("%H:%M")
+    total_min = max(1, int(round(eta_sec / 60.0)))
+    if total_min >= 60:
+        hrs, mins = divmod(total_min, 60)
+        dur_txt = f"~{hrs}h {mins:02d}m" if mins > 0 else f"~{hrs}h 00m"
+    else:
+        dur_txt = f"~{total_min}m"
+    eta_lbl = f"{dur_txt} (finish ~{fin_hhmm})"
+    eta_ui = f"{eta_sec // 60}m {eta_sec % 60:02d}s" if eta_sec >= 60 else f"{eta_sec}s"
+    return {
+        "eta_seconds": eta_sec,
+        "eta_finish_time": fin_hhmm,
+        "eta_label": eta_lbl,
+        "eta": eta_ui,
+    }
+
+
+def update_prog(done_idx, total, saved, skipped_global=None, leased_others=None, chunk_num=None, force_recheck=None, item_duration=None):
     if done_idx <= 0 or _loop_t0[0] is None:
         _loop_t0[0] = time.time()
+        if done_idx <= 0:
+            _eta_samples.clear()
+    if item_duration is not None:
+        try:
+            d_val = float(item_duration)
+            if 0.05 <= d_val <= 180.0:
+                _eta_samples.append(d_val)
+        except Exception:
+            pass
     pct = round((done_idx / total) * 100, 1) if total > 0 else 0.0
-    eta = "Calculating..."
-    if done_idx > 0 and total > done_idx and _loop_t0[0]:
-        rem = int(((time.time() - _loop_t0[0]) / done_idx) * (total - done_idx))
-        eta = f"{rem//60}m {rem%60:02d}s" if rem >= 60 else f"{rem}s"
-    elif total > 0 and done_idx >= total:
-        eta = "0s"
+    rem_items = max(0, int(total or 0) - int(done_idx or 0))
+    eta_info = _compute_rolling_eta(_eta_samples, rem_items, min_samples=4)
     with state_lock:
         prev = state.get("progress") or {}
         state["progress"] = {
@@ -349,7 +384,10 @@ def update_prog(done_idx, total, saved, skipped_global=None, leased_others=None,
             "total": total,
             "saved": saved,
             "percent": pct,
-            "eta": eta,
+            "eta": eta_info["eta"],
+            "eta_seconds": eta_info["eta_seconds"],
+            "eta_finish_time": eta_info["eta_finish_time"],
+            "eta_label": eta_info["eta_label"],
             "skipped_global_checked": int(prev.get("skipped_global_checked", 0) if skipped_global is None else skipped_global),
             "leased_by_others": int(prev.get("leased_by_others", 0) if leased_others is None else leased_others),
             "chunk_num": int(prev.get("chunk_num", 0) if chunk_num is None else chunk_num),
@@ -1603,6 +1641,9 @@ def emit_telemetry(
                 return
             ver_info = _load_version_info()
             resolved_nm = _resolve_teammate_name(DEVICE_ID)
+            with state_lock:
+                _p_snap = dict(state.get("progress") or {})
+            _is_active_ev = str(event or "").lower() in ("started", "heartbeat", "resumed", "paused") or str(status or "").lower() in ("running", "paused")
             payload = {
                 "action": "telemetry",
                 "relay_secret": cfg.get("relay_secret") or DEFAULT_RELAY_SECRET,
@@ -1624,6 +1665,9 @@ def emit_telemetry(
                 "current_item": str(current_item or ""),
                 "last_extracted_id": str(last_extracted_id or ""),
                 "output_filename": str(output_filename or ""),
+                "eta_seconds": _p_snap.get("eta_seconds") if _is_active_ev else None,
+                "eta_finish_time": str(_p_snap.get("eta_finish_time") or "") if _is_active_ev else "",
+                "eta_label": str(_p_snap.get("eta_label") or "") if _is_active_ev else "",
                 "recent_ids": batch_copy,
                 "error": str(error_trace or ""),
                 "auto_skip_mode": bool(auto_skip_mode),
@@ -3475,7 +3519,7 @@ def _s1_checked_status(start_num, end_num, session_code="", force_recheck=False)
             "force_recheck": bool(force_recheck),
         },
         timeout=25.0,
-        max_retries=2,
+        max_retries=3,
     )
 
 def _s1_claim_chunk(start_num, end_num, session_code, chunk_size=S1_CHUNK_SIZE, force_recheck=False, cursor=0):
@@ -3493,7 +3537,7 @@ def _s1_claim_chunk(start_num, end_num, session_code, chunk_size=S1_CHUNK_SIZE, 
             "ttl_sec": 900,
         },
         timeout=30.0,
-        max_retries=4,
+        max_retries=5,
     )
 
 def _s1_commit_and_claim_next(lease_id, confirmed_ids, session_code, next_claim=None):
@@ -3566,6 +3610,7 @@ def _is_crash_exception(exc):
         "crashed",
         "target closed",
         "page closed",
+        "page crashed",
         "session closed",
         "inspected target",
         "browser has been closed",
@@ -3573,6 +3618,10 @@ def _is_crash_exception(exc):
         "execution context was destroyed",
         "frame was detached",
         "aw, snap",
+        "status_breakpoint",
+        "status_access_violation",
+        "out of memory",
+        "connection closed",
         "renderer",
     )
     return any(tok in msg for tok in crash_tokens)
@@ -3734,6 +3783,11 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
             _launch_args = [
                 "--window-position=530,0",
                 "--window-size=910,900",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--disable-renderer-backgrounding",
                 "--disable-blink-features=AutomationControlled",
                 "--disable-save-password-bubble",
                 "--disable-popup-blocking",
@@ -3894,6 +3948,146 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
                 total_work = len(pending_chunk_ids)
                 add_log("⚠️ Could not reach Cloud Relay for chunk leasing — running safe sequential local fallback.")
 
+            def _open_fresh_hs_config_page(ctx, old_pg, crash_ev, reason="periodic RAM recycle"):
+                """Open a fresh Playwright page inside the SAME authenticated context (zero extra MFA OTP),
+                close old/extra tabs to free Windows Chromium RAM, and re-navigate to HS Configuration."""
+                last_extract_ts[0] = time.time()
+                add_log(f"♻️ [RAM Recycle] Reopening fresh e-Trust HS Configuration tab ({reason}) — keeping session (no extra OTP)...")
+                crash_ev.clear()
+                last_err = None
+                for _attempt in range(2):
+                    new_pg = None
+                    try:
+                        new_pg = ctx.new_page()
+                        new_pg.set_default_timeout(15000)
+                        try:
+                            new_pg.on("crash", lambda *_: crash_ev.set())
+                        except Exception:
+                            pass
+                        # Close old bloated page and any stray popup tabs to release Chromium renderer memory
+                        try:
+                            for pg_item in list(ctx.pages):
+                                if pg_item is not new_pg:
+                                    try:
+                                        pg_item.close()
+                                    except Exception:
+                                        pass
+                        except Exception:
+                            pass
+                        if old_pg is not None and old_pg is not new_pg:
+                            try:
+                                if not old_pg.is_closed():
+                                    old_pg.close()
+                            except Exception:
+                                pass
+                        gc.collect()
+                        last_extract_ts[0] = time.time()
+
+                        new_pg.goto("https://etrust.my.coway.com/common/main.do", wait_until="domcontentloaded", timeout=45000)
+                        if not sleep_interruptible(1.2):
+                            raise InterruptedError("Stopped by user.")
+                        kicked_r, kick_rsn_r = _is_session_kicked_out(new_pg)
+                        if kicked_r:
+                            raise _SessionKickoutError(kick_rsn_r)
+
+                        nav_ok = False
+                        for _ in range(25):
+                            with state_lock:
+                                if state["stop_requested"]:
+                                    raise InterruptedError("Stopped by user.")
+                            if is_page_crashed(new_pg, crash_ev):
+                                raise _TabCrashError("Fresh tab crashed while loading e-Trust dashboard.")
+                            if "main.do" in (new_pg.url or "") or new_pg.locator("text=All menu").count() > 0:
+                                if click_sidebar_menu(new_pg, "Service", verify_child_text="Heart Service Execution"):
+                                    nav_ok = True
+                                    break
+                            kicked_r2, kick_rsn_r2 = _is_session_kicked_out(new_pg)
+                            if kicked_r2:
+                                raise _SessionKickoutError(kick_rsn_r2)
+                            if not sleep_interruptible(0.8):
+                                raise InterruptedError("Stopped by user.")
+                        if not nav_ok:
+                            raise RuntimeError("Could not expand 'Service' menu on recycled tab.")
+
+                        if not sleep_interruptible(0.6):
+                            raise InterruptedError("Stopped by user.")
+                        for _ in range(15):
+                            with state_lock:
+                                if state["stop_requested"]:
+                                    raise InterruptedError("Stopped by user.")
+                            if click_sidebar_menu(new_pg, "Heart Service Execution", verify_child_text="HS Configuration"):
+                                break
+                            if not sleep_interruptible(0.6):
+                                raise InterruptedError("Stopped by user.")
+
+                        if not sleep_interruptible(0.6):
+                            raise InterruptedError("Stopped by user.")
+                        hs_ok = False
+                        for _ in range(15):
+                            with state_lock:
+                                if state["stop_requested"]:
+                                    raise InterruptedError("Stopped by user.")
+                            if click_sidebar_menu(new_pg, "HS Configuration"):
+                                hs_ok = True
+                                break
+                            if not sleep_interruptible(0.6):
+                                raise InterruptedError("Stopped by user.")
+                        if not hs_ok:
+                            raise RuntimeError("Could not click 'HS Configuration' on recycled tab.")
+
+                        if not sleep_interruptible(1.8):
+                            raise InterruptedError("Stopped by user.")
+                        for _ in range(8):
+                            with state_lock:
+                                if state["stop_requested"]:
+                                    raise InterruptedError("Stopped by user.")
+                            if click_box_with_arrow(new_pg):
+                                break
+                            if not sleep_interruptible(0.6):
+                                raise InterruptedError("Stopped by user.")
+
+                        last_extract_ts[0] = time.time()
+                        add_log("✅ [RAM Recycle] Fresh e-Trust HS Configuration tab ready (memory cleared)!")
+                        return new_pg
+                    except (InterruptedError, _SessionKickoutError):
+                        raise
+                    except Exception as rec_e:
+                        last_err = rec_e
+                        old_pg = new_pg if new_pg is not None else old_pg
+                        if _attempt == 0:
+                            add_log(f"  ⚠️ Tab reopen attempt 1 failed ({str(rec_e)[:100]}), retrying once...")
+                            if not sleep_interruptible(1.2):
+                                raise InterruptedError("Stopped by user.")
+                raise _TabCrashError(f"Failed to reopen fresh e-Trust tab after 2 attempts: {last_err}")
+
+            S1_PAGE_RECYCLE_EVERY = 175
+            S1_MAX_TAB_CRASH_RECOVERIES = 6
+            S1_MAX_CONSECUTIVE_CRASHES = 3
+            items_since_recycle = 0
+            tab_crash_recoveries = 0
+            consecutive_tab_crashes = 0
+
+            def _recover_s1_tab_crash(cid_num, cid_str, err, already_saved=False):
+                nonlocal page, items_since_recycle, tab_crash_recoveries, consecutive_tab_crashes, recheck_cursor
+                tab_crash_recoveries += 1
+                consecutive_tab_crashes += 1
+                if tab_crash_recoveries > S1_MAX_TAB_CRASH_RECOVERIES or consecutive_tab_crashes > S1_MAX_CONSECUTIVE_CRASHES:
+                    raise _TabCrashError(
+                        f"Browser tab crashed repeatedly ({tab_crash_recoveries}x, {consecutive_tab_crashes} consecutive) at Customer ID {cid_str}: {err}"
+                    )
+                note = "row already saved" if already_saved else f"ID {cid_str} left unchecked"
+                add_log(
+                    f"🩹 [Auto-Recover #{tab_crash_recoveries}/{S1_MAX_TAB_CRASH_RECOVERIES}] "
+                    f"Tab crash / Frame detached at Customer ID {cid_str} ({str(err)[:110]}) — "
+                    f"reopening fresh e-Trust tab & continuing from next ID ({note})..."
+                )
+                recheck_cursor = max(recheck_cursor, cid_num + 1)
+                page = _open_fresh_hs_config_page(
+                    context, page, page_crashed_event,
+                    reason=f"auto-recovery #{tab_crash_recoveries} after {cid_str}",
+                )
+                items_since_recycle = 0
+
             stop_loop_now = False
             while pending_chunk_ids and not stop_loop_now:
                 for current_num in pending_chunk_ids:
@@ -3915,10 +4109,33 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
 
                     current_str = str(current_num)
                     last_current_str = current_str
-                    _check_watchdog_and_crash(current_str)
-                    kicked, kick_rsn = _is_session_kicked_out(page)
-                    if kicked:
-                        raise _SessionKickoutError(kick_rsn)
+                    item_active_t0 = time.time()
+
+                    # Periodic browser tab recycling every 175 items to prevent Windows Chromium RAM buildup / Aw, Snap!
+                    if items_since_recycle >= S1_PAGE_RECYCLE_EVERY:
+                        try:
+                            page = _open_fresh_hs_config_page(
+                                context, page, page_crashed_event,
+                                reason=f"periodic RAM recycle after {items_since_recycle} items",
+                            )
+                            items_since_recycle = 0
+                        except (_StallTimeoutError, _SessionKickoutError, InterruptedError):
+                            raise
+                        except Exception as _rec_err:
+                            if isinstance(_rec_err, _TabCrashError) or _is_crash_exception(_rec_err) or page_crashed_event.is_set():
+                                _recover_s1_tab_crash(current_num, current_str, _rec_err, already_saved=False)
+                                continue
+                            raise
+
+                    items_since_recycle += 1
+                    try:
+                        _check_watchdog_and_crash(current_str)
+                        kicked, kick_rsn = _is_session_kicked_out(page)
+                        if kicked:
+                            raise _SessionKickoutError(kick_rsn)
+                    except _TabCrashError as _pre_ce:
+                        _recover_s1_tab_crash(current_num, current_str, _pre_ce, already_saved=False)
+                        continue
 
                     add_log(f"[{checked_cnt + 1}/{max(total_work, checked_cnt + 1)}] [Chunk #{max(1, chunk_num)}] Searching Customer ID {current_str}...")
 
@@ -4184,6 +4401,7 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
 
                         if grid_status == "NO_DATA_CONFIRMED":
                             # Confirmed empty by rendered HS Configuration grid -> mark checked!
+                            consecutive_tab_crashes = 0
                             chunk_confirmed_ids.append(current_num)
                             total_confirmed_this_run += 1
                             last_completed_num = current_num
@@ -4192,7 +4410,7 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
                             _hb_metrics["current"] = checked_cnt
                             _hb_metrics["saved"] = len(extracted_records)
                             _hb_metrics["current_item"] = current_str
-                            update_prog(checked_cnt, total_work, len(extracted_records), skipped_global=skipped_global_checked, leased_others=leased_by_others, chunk_num=chunk_num, force_recheck=force_recheck)
+                            update_prog(checked_cnt, total_work, len(extracted_records), skipped_global=skipped_global_checked, leased_others=leased_by_others, chunk_num=chunk_num, force_recheck=force_recheck, item_duration=(time.time() - item_active_t0))
                             emit_live_progress(range_label, checked_cnt, total_work, len(extracted_records), last_saved_customer_id or current_str, session_code)
                             continue
 
@@ -4203,7 +4421,7 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
                             _hb_metrics["current"] = checked_cnt
                             _hb_metrics["saved"] = len(extracted_records)
                             _hb_metrics["current_item"] = current_str
-                            update_prog(checked_cnt, total_work, len(extracted_records), skipped_global=skipped_global_checked, leased_others=leased_by_others, chunk_num=chunk_num, force_recheck=force_recheck)
+                            update_prog(checked_cnt, total_work, len(extracted_records), skipped_global=skipped_global_checked, leased_others=leased_by_others, chunk_num=chunk_num, force_recheck=force_recheck, item_duration=(time.time() - item_active_t0))
                             continue
 
                         if not sleep_interruptible(0.5):
@@ -4300,11 +4518,15 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
                             return res;
                         }
                         """)
-                    except (_TabCrashError, _StallTimeoutError, _SessionKickoutError, InterruptedError):
+                    except (_StallTimeoutError, _SessionKickoutError, InterruptedError):
                         raise
+                    except _TabCrashError as _iter_ce:
+                        _recover_s1_tab_crash(current_num, current_str, _iter_ce, already_saved=False)
+                        continue
                     except Exception as iter_exc:
-                        if _is_crash_exception(iter_exc):
-                            raise _TabCrashError(f"Browser tab crashed (Aw, Snap!) at Customer ID {current_str}: {iter_exc}")
+                        if _is_crash_exception(iter_exc) or page_crashed_event.is_set():
+                            _recover_s1_tab_crash(current_num, current_str, iter_exc, already_saved=False)
+                            continue
                         kicked_e, kick_rsn_e = _is_session_kicked_out(page)
                         if kicked_e:
                             raise _SessionKickoutError(kick_rsn_e)
@@ -4336,11 +4558,21 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
                     last_saved_customer_id = current_str
                     add_log(f"✅ Saved {current_str} | Order: {scraped['order_no']} | {scraped['cust_name']} | {scraped['nric']} | {scraped['product']}")
 
-                    # Step K: Click CLOSE on the Popup and verify closed
-                    if close_basic_info_popup(page, popup_page, is_sep_win):
-                        pass
-                    else:
-                        add_log("  -> Step K warning: Retried closing popup.")
+                    # Step K: Click CLOSE on the Popup and verify closed (with crash auto-recovery)
+                    _crashed_on_close = False
+                    try:
+                        if close_basic_info_popup(page, popup_page, is_sep_win):
+                            pass
+                        else:
+                            add_log("  -> Step K warning: Retried closing popup.")
+                    except Exception as _close_exc:
+                        if _is_crash_exception(_close_exc) or page_crashed_event.is_set():
+                            _crashed_on_close = True
+                            _recover_s1_tab_crash(current_num, current_str, _close_exc, already_saved=True)
+                        else:
+                            add_log(f"  -> Step K warning: popup close error ({str(_close_exc)[:90]})")
+                    if not _crashed_on_close:
+                        consecutive_tab_crashes = 0
 
                     # Step L: Loop to next Customer ID in chunk
                     last_completed_num = current_num
@@ -4349,7 +4581,7 @@ def extraction_worker(start_num, count, force_bypass=False, force_recheck=False)
                     _hb_metrics["current"] = checked_cnt
                     _hb_metrics["saved"] = len(extracted_records)
                     _hb_metrics["current_item"] = current_str
-                    update_prog(checked_cnt, total_work, len(extracted_records), skipped_global=skipped_global_checked, leased_others=leased_by_others, chunk_num=chunk_num, force_recheck=force_recheck)
+                    update_prog(checked_cnt, total_work, len(extracted_records), skipped_global=skipped_global_checked, leased_others=leased_by_others, chunk_num=chunk_num, force_recheck=force_recheck, item_duration=(time.time() - item_active_t0))
                     emit_live_progress(
                         range_label, checked_cnt, total_work, len(extracted_records), current_str, session_code,
                         new_id_entry={"customer_id": current_str, "order_no": scraped.get("order_no", ""), "saved": True},
